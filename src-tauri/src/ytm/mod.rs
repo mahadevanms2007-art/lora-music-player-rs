@@ -160,6 +160,19 @@ impl YtmClient {
         }
 
         if tracks.is_empty() {
+            if let Ok(fallback) = self.search_songs("top hits", 25).await {
+                for track in fallback {
+                    if seen.insert(track.video_id.clone()) {
+                        tracks.push(track);
+                        if tracks.len() >= 30 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if tracks.is_empty() {
             if let Some(err) = last_err {
                 return Err(err);
             }

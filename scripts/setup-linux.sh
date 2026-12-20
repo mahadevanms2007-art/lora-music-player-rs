@@ -62,6 +62,10 @@ if command -v pacman >/dev/null 2>&1; then
     alsa-lib
     dbus
     patchelf
+    gst-plugins-good
+    gst-plugins-bad
+    gst-libav
+    gst-plugin-pipewire
   )
   OPTIONAL_PKGS=(yt-dlp ffmpeg)
 elif command -v apt-get >/dev/null 2>&1; then
@@ -81,6 +85,9 @@ elif command -v apt-get >/dev/null 2>&1; then
     curl
     wget
     file
+    gstreamer1.0-plugins-good
+    gstreamer1.0-plugins-bad
+    gstreamer1.0-libav
   )
   OPTIONAL_PKGS=(yt-dlp ffmpeg)
 elif command -v dnf >/dev/null 2>&1; then
@@ -102,6 +109,9 @@ elif command -v dnf >/dev/null 2>&1; then
     curl
     wget
     file
+    gstreamer1-plugins-good
+    gstreamer1-plugins-bad-free
+    pipewire-gstreamer
   )
   OPTIONAL_PKGS=(yt-dlp ffmpeg-free)
 else

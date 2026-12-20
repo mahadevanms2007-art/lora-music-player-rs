@@ -168,7 +168,9 @@ function buildDemoTracks() {
         accent: '#4cc3ff',
         badge: 'P3R',
       }),
-      audioUrl: synthTrack(
+      durationSec: 38,
+      audioUrl: '',
+      buildAudio: () => synthTrack(
         112,
         [
           [220, 261.63, 329.63, 392.0],
@@ -195,7 +197,9 @@ function buildDemoTracks() {
         accent: '#ff6384',
         badge: 'FM',
       }),
-      audioUrl: synthTrack(
+      durationSec: 30,
+      audioUrl: '',
+      buildAudio: () => synthTrack(
         96,
         [
           [196, 246.94, 293.66, 392],
@@ -222,7 +226,9 @@ function buildDemoTracks() {
         accent: '#3ee8b5',
         badge: 'ARC',
       }),
-      audioUrl: synthTrack(
+      durationSec: 26,
+      audioUrl: '',
+      buildAudio: () => synthTrack(
         104,
         [
           [164.81, 207.65, 246.94, 329.63],

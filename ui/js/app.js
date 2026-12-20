@@ -1366,9 +1366,16 @@ async function loadTrack(index, autoPlay = false) {
   }
   if (gen !== state.loadGen) return;
 
-  audio.src = track.audioUrl || '';
-  audio.playbackRate = parseFloat(els.speedSelect?.value || '1') || 1;
-  audio.load();
+  if (!track.audioUrl && typeof track.buildAudio === 'function' && autoPlay) {
+    track.audioUrl = track.buildAudio();
+  }
+  if (track.audioUrl) {
+    audio.src = track.audioUrl;
+    audio.playbackRate = parseFloat(els.speedSelect?.value || '1') || 1;
+    audio.load();
+  } else {
+    audio.removeAttribute('src');
+  }
   renderLibrary();
 
   // Background prefetch next YTM track in queue so skipping plays near-instantly
@@ -1439,6 +1446,12 @@ async function togglePlay(forcePlay = null) {
   const shouldPlay = forcePlay !== null ? forcePlay : !state.isPlaying;
 
   if (shouldPlay) {
+    if (!track.audioUrl && typeof track.buildAudio === 'function') {
+      track.audioUrl = track.buildAudio();
+      audio.src = track.audioUrl;
+      audio.playbackRate = parseFloat(els.speedSelect?.value || '1') || 1;
+      audio.load();
+    }
     if (!track.audioUrl) {
       state.isPlaying = false;
       updatePlayButton();
@@ -1964,6 +1977,21 @@ audio.addEventListener('ended', () => {
   } else {
     nextTrack(1);
   }
+});
+audio.addEventListener('error', () => {
+  if (!audio.getAttribute('src')) return;
+  const code = audio.error?.code;
+  const msg =
+    code === 4
+      ? 'Audio format/sink unavailable (on Linux install gst-plugins-good, gst-plugins-bad, gst-libav, gst-plugin-pipewire)'
+      : code === 3
+        ? 'Audio decode error — install GStreamer plugins (gst-plugins-good, gst-libav)'
+        : code === 2
+          ? 'Audio stream network error'
+          : 'Audio playback error';
+  const hint = document.getElementById('dropHint');
+  if (hint) hint.textContent = msg;
+  showToast(msg, 'error');
 });
 
 // File / Folder / LRC triggers (native pickers in Tauri, <label for="..."> fallback in browser)
