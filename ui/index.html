@@ -1,0 +1,673 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lora Music Player</title>
+  <link rel="icon" type="image/x-icon" href="lora.ico" />
+  <link rel="apple-touch-icon" href="lora.png" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="ambient-backdrop" aria-hidden="true">
+    <div class="ambient-layer layer-base"></div>
+    <div class="ambient-layer layer-glow-a"></div>
+    <div class="ambient-layer layer-glow-b"></div>
+    <div class="ambient-noise"></div>
+  </div>
+
+  <main class="player-shell" id="playerShell">
+    <!-- Top subtle bar: brand + tabs + adding local tracks -->
+    <header class="top-bar">
+      <div class="top-left">
+        <span class="brand-pill" title="Lora Music Player">
+          <img class="brand-logo" src="lora.png" alt="Lora" />
+          <span>Lora</span>
+        </span>
+        <nav class="tab-switcher" role="tablist" aria-label="Player Views">
+          <button class="tab-btn active" id="tabNowPlaying" role="tab" aria-selected="true">Now Playing</button>
+          <button class="tab-btn" id="tabDashboard" role="tab" aria-selected="false">Dashboard</button>
+          <button class="tab-btn" id="tabLibrary" role="tab" aria-selected="false">Songs &amp; Playlists</button>
+          <button class="tab-btn" id="tabStats" role="tab" aria-selected="false">Stats</button>
+        </nav>
+        <label for="fileInput" class="icon-pill" id="btnAddFiles" title="Add audio or .lrc files" tabindex="0" role="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M5 12h14"/>
+          </svg>
+          <span>Add Tracks</span>
+        </label>
+        <label for="folderInput" class="icon-pill" id="btnAddFolder" title="Load a music folder" tabindex="0" role="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>
+          </svg>
+          <span>Folder</span>
+        </label>
+      </div>
+      <div class="top-right">
+        <span class="drop-hint" id="dropHint">Drop MP3, FLAC, M4A, WAV, OGG or LRC</span>
+        <span class="network-badge online" id="networkBadge" title="Network status">Online</span>
+        <button class="icon-btn top-icon-btn" id="btnSettings" type="button" title="Desktop Settings (Ctrl+,)" aria-label="Desktop Settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 2-column split matching reference tablet layout -->
+    <section class="split-stage" id="viewNowPlaying">
+      <!-- LEFT PANE: Spinning Disc Cover + Radial Visualizer + Track Info + Scrubber + Transport -->
+      <section class="left-pane">
+        <div class="disc-stage">
+          <canvas id="visualizerCanvas" class="visualizer-canvas" aria-hidden="true"></canvas>
+          <div class="disc-halo" aria-hidden="true"></div>
+          <div class="disc-platter" id="discPlatter">
+            <div class="disc-vinyl-ring"></div>
+            <div class="disc-art-wrap">
+              <img id="coverImage" class="cover-image" alt="Album Cover" draggable="false" />
+            </div>
+            <div class="disc-sheen" aria-hidden="true"></div>
+            <div class="disc-spindle" aria-hidden="true">
+              <div class="disc-spindle-hole"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="controls-block">
+          <!-- Title, Artist, Like & Audio actions -->
+          <div class="meta-row">
+            <div class="meta-text">
+              <h1 class="track-title" id="trackTitle">Full Moon, Full Life</h1>
+              <p class="track-artist" id="trackArtist">Lotus Juice, Azumi Takahashi</p>
+            </div>
+            <div class="meta-actions">
+              <button class="icon-btn like-btn" id="btnLike" title="Favorite" aria-pressed="false">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>
+                </svg>
+              </button>
+              <button class="icon-btn" id="btnOfflineTrack" title="Save track offline">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                  <polyline points="7 10 12 15 17 10"/>
+                  <line x1="12" y1="15" x2="12" y2="3"/>
+                </svg>
+              </button>
+              <button class="icon-btn" id="btnLoadLrc" title="Load .lrc lyrics for current song">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                  <polyline points="14 2 14 8 20 8"/>
+                  <line x1="8" y1="13" x2="16" y2="13"/>
+                  <line x1="8" y1="17" x2="13" y2="17"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- Progress / Scrubber -->
+          <div class="progress-wrap">
+            <div class="progress-track" id="progressTrack" role="slider" aria-label="Seek" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+              <div class="progress-fill" id="progressFill"></div>
+              <div class="progress-thumb" id="progressThumb"></div>
+            </div>
+            <div class="time-row">
+              <span id="timeCurrent">00:00</span>
+              <span id="timeTotal">00:00</span>
+            </div>
+          </div>
+
+          <!-- Transport Row -->
+          <div class="transport-row">
+            <button class="icon-btn" id="btnMode" title="Playback mode: List Loop">
+              <svg id="iconModeLoop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="17 1 21 5 17 9"/>
+                <path d="M3 11V9a4 4 0 0 1 4-4h14"/>
+                <polyline points="7 23 3 19 7 15"/>
+                <path d="M21 13v2a4 4 0 0 1-4 4H3"/>
+              </svg>
+            </button>
+
+            <button class="icon-btn transport-step" id="btnPrev" title="Previous">
+              <svg viewBox="0 0 24 24" fill="currentColor">
+                <rect x="4" y="5" width="2.5" height="14" rx="1"/>
+                <path d="M19 5.6a.9.9 0 0 0-1.4-.75l-9.5 6.4a.9.9 0 0 0 0 1.5l9.5 6.4A.9.9 0 0 0 19 18.4V5.6z"/>
+              </svg>
+            </button>
+
+            <button class="play-btn" id="btnPlay" title="Play / Pause">
+              <svg class="icon-play" id="iconPlay" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M7.5 4.8a1 1 0 0 1 1.52-.85l10.6 7.2a1 1 0 0 1 0 1.66l-10.6 7.2a1 1 0 0 1-1.52-.85V4.8z"/>
+              </svg>
+              <svg class="icon-pause hidden" id="iconPause" viewBox="0 0 24 24" fill="currentColor">
+                <rect x="6.5" y="4.5" width="3.8" height="15" rx="1.2"/>
+                <rect x="13.7" y="4.5" width="3.8" height="15" rx="1.2"/>
+              </svg>
+            </button>
+
+            <button class="icon-btn transport-step" id="btnNext" title="Next">
+              <svg viewBox="0 0 24 24" fill="currentColor">
+                <rect x="17.5" y="5" width="2.5" height="14" rx="1"/>
+                <path d="M5 5.6a.9.9 0 0 1 1.4-.75l9.5 6.4a.9.9 0 0 1 0 1.5L6.4 19.15A.9.9 0 0 1 5 18.4V5.6z"/>
+              </svg>
+            </button>
+
+            <button class="icon-btn" id="btnQueue" title="Playlist / Queue">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <line x1="4" y1="6" x2="20" y2="6"/>
+                <line x1="4" y1="12" x2="15" y2="12"/>
+                <line x1="4" y1="18" x2="12" y2="18"/>
+                <path d="M18 14v5M15.5 16.5h5" stroke-width="1.8"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT PANE: Synced Scrolling Lyrics -->
+      <section class="right-pane">
+        <div class="lyrics-viewport" id="lyricsViewport">
+          <div class="lyrics-list" id="lyricsList"></div>
+        </div>
+
+        <div class="lyrics-footer">
+          <div class="volume-control" title="Volume">
+            <button class="icon-btn mini-btn" id="btnMute" title="Mute">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+              </svg>
+            </button>
+            <input type="range" id="volumeSlider" class="volume-slider" min="0" max="1" step="0.01" value="0.85" aria-label="Volume" />
+          </div>
+
+          <div class="lyrics-tools">
+            <button class="tool-circle active" id="btnTranslate" title="Toggle translation line">译</button>
+            <button class="tool-circle" id="btnMore" title="Lyric timing & options">•••</button>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <!-- DASHBOARD TAB (Spotify-inspired personalized Home: Filter pills, 4x2 Quick Picks, Featured New Release + Made For You Mixes, Recents, Related, Genre Picks) -->
+    <section class="dashboard-stage hidden" id="viewDashboard">
+      <div class="dash-topbar">
+        <div class="dash-pills" id="dashFilterBar">
+          <button class="dash-pill active" data-filter="all">All</button>
+          <button class="dash-pill" data-filter="music">Music</button>
+          <button class="dash-pill" data-filter="related">Related</button>
+          <button class="dash-pill" data-filter="genre">By Genre</button>
+        </div>
+        <div class="stats-controls">
+          <span class="library-count" id="dashboardSubtitle">Personalized from your searches, plays &amp; genres</span>
+          <button class="icon-pill" id="btnRefreshDashboard" title="Refresh recommendations">Refresh</button>
+        </div>
+      </div>
+
+      <!-- 4x2 Compact Quick-Pick Grid -->
+      <div class="dash-quick-grid" id="dashQuickGrid"></div>
+
+      <!-- Middle 2-Column Hero: New Release Spotlight + Made For You Daily Mixes -->
+      <div class="dash-hero-row" id="dashHeroRow">
+        <div class="dash-hero-release" id="dashFeaturedReleaseCard">
+          <div class="dash-release-head">
+            <img class="dash-release-avatar" id="dashFeaturedAvatar" src="" alt="" />
+            <div>
+              <span class="dash-eyebrow">New release from</span>
+              <h3 class="dash-release-artist" id="dashFeaturedArtist">YouTube Music</h3>
+            </div>
+          </div>
+          <div class="dash-release-box">
+            <img class="dash-release-cover" id="dashFeaturedCover" src="" alt="" />
+            <div class="dash-release-info">
+              <span class="dash-release-type" id="dashFeaturedMeta">Single</span>
+              <div class="dash-release-title" id="dashFeaturedTitle">Loading fresh releases...</div>
+              <div class="dash-release-actions">
+                <button class="dash-circle-play" id="btnFeaturedPlay" title="Play release">
+                  <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="7 4 20 12 7 20 7 4"/></svg>
+                </button>
+                <button class="dash-circle-add" id="btnFeaturedSave" title="Open or queue release">+</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="dash-hero-mixes" id="dashMadeForWrap">
+          <div class="dash-section-head">
+            <div>
+              <span class="dash-eyebrow">Made For</span>
+              <h3 class="dash-madefor-title" id="dashMadeForHeading">Your Listening Profile</h3>
+            </div>
+            <button class="dash-show-all" id="btnShowAllMixes">Show all</button>
+          </div>
+          <div class="dash-mix-row" id="dashDailyMixes"></div>
+        </div>
+      </div>
+
+      <!-- Recents Shelf -->
+      <section class="dash-section" id="dashSectionRecents">
+        <div class="dash-section-head">
+          <h3>Recents</h3>
+          <button class="dash-show-all" id="btnShowAllRecents">Show all</button>
+        </div>
+        <div class="dash-shelf" id="dashRecents"></div>
+      </section>
+
+      <!-- Related Songs Shelf -->
+      <section class="dash-section" id="dashSectionRelated">
+        <div class="dash-section-head">
+          <div class="dash-head-left">
+            <h3>Related Songs</h3>
+            <span class="library-count" id="dashRelHint">Inspired by your plays &amp; searches</span>
+          </div>
+          <button class="dash-show-all" id="btnShowAllRelated">Show all</button>
+        </div>
+        <div class="dash-shelf" id="dashRelated"></div>
+      </section>
+
+      <!-- By Genre Shelf -->
+      <section class="dash-section" id="dashSectionGenre">
+        <div class="dash-section-head">
+          <div class="dash-head-left">
+            <h3 id="dashGenreTitle">More in Your Top Genre</h3>
+            <span class="library-count" id="dashGenreHint">Curated from your genre profile</span>
+          </div>
+          <button class="dash-show-all" id="btnShowAllGenre">Show all</button>
+        </div>
+        <div class="dash-shelf" id="dashGenrePicks"></div>
+      </section>
+
+      <!-- Recommended For You & New Releases Shelves -->
+      <section class="dash-section" id="dashSectionRecommended">
+        <div class="dash-section-head">
+          <div class="dash-head-left">
+            <h3>Recommended For You</h3>
+            <span class="library-count" id="dashRecHint">From your recent searches &amp; artists</span>
+          </div>
+          <button class="dash-show-all" id="btnShowAllRec">Show all</button>
+        </div>
+        <div class="dash-shelf" id="dashRecommended"></div>
+      </section>
+
+      <section class="dash-section" id="dashSectionReleases">
+        <div class="dash-section-head">
+          <h3>New Releases</h3>
+          <span class="library-count">Fresh albums &amp; singles</span>
+        </div>
+        <div class="dash-shelf" id="dashNewReleases"></div>
+      </section>
+    </section>
+
+    <!-- SONGS & PLAYLISTS TAB -->
+    <section class="library-stage hidden" id="viewLibrary">
+      <aside class="playlist-sidebar">
+        <div class="sidebar-header">
+          <h2>Playlists</h2>
+          <button class="icon-pill mini-pill" id="btnNewPlaylist" title="Create new playlist">+ New</button>
+        </div>
+        <ul class="playlist-nav" id="playlistNav"></ul>
+      </aside>
+
+      <div class="library-main">
+        <div class="library-header">
+          <div>
+            <h2 id="libraryTitle">All Songs</h2>
+            <span class="library-count" id="libraryCount">0 tracks</span>
+          </div>
+          <div class="library-actions">
+            <div class="ytm-search-wrap" id="ytmSearchWrap">
+              <input type="search" id="ytmSearchInput" class="ytm-search-input" placeholder="Search YouTube Music..." />
+              <button class="icon-pill" id="btnYtmSearch">Search</button>
+            </div>
+            <button class="icon-pill" id="btnDownloadPlaylist" title="Save playlist tracks offline">Download</button>
+            <button class="icon-pill" id="btnShuffleAll" title="Shuffle current playlist">Shuffle</button>
+            <button class="icon-pill" id="btnPlayAll">Play All</button>
+          </div>
+        </div>
+        <div class="song-table-wrap">
+          <ul class="song-list" id="songList"></ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- STATS TAB (Spotify Listening Stats style: Hero Minutes, Top Artist & Top Song Showcase, Insights, Playtime & Rankings) -->
+    <section class="stats-stage hidden" id="viewStats">
+      <div class="stats-topbar">
+        <div>
+          <h2>Listening stats</h2>
+          <span class="library-count" id="statsSubtitle">Monthly &amp; Yearly Analytics</span>
+        </div>
+        <div class="stats-controls">
+          <div class="tab-switcher" role="tablist" aria-label="Stats Period">
+            <button class="tab-btn active" id="btnStatsMonth">Monthly</button>
+            <button class="tab-btn" id="btnStatsYear">Yearly</button>
+            <button class="tab-btn" id="btnStatsAll">All Time</button>
+          </div>
+          <select id="statsPeriodSelect" class="song-playlist-select" title="Select month or year"></select>
+          <button class="icon-pill mini-pill" id="btnResetStats" title="Clear listening history">Reset</button>
+        </div>
+      </div>
+
+      <!-- Minutes Listened Hero + Latest Insights Streak Card -->
+      <div class="stats-hero-row">
+        <article class="stats-card stats-minutes-card">
+          <span class="stats-card-kicker">Minutes listened</span>
+          <div class="stats-minutes-val" id="statMinutesBig">0</div>
+          <div class="stats-mini-meta">
+            <span class="stats-meta-pill">Playtime: <strong id="statTotalTime">0s</strong></span>
+            <span class="stats-meta-pill">Tracks played: <strong id="statTotalPlays">0</strong></span>
+            <span class="stats-meta-pill">Top genre: <strong id="statTopGenre">—</strong></span>
+          </div>
+        </article>
+
+        <article class="stats-insight-card" id="statsInsightCard">
+          <span class="stats-insight-eyebrow">Your latest insights</span>
+          <div class="stats-insight-body">
+            <img class="stats-insight-cover" id="statsInsightCover" src="" alt="" />
+            <div class="stats-insight-text">
+              <div class="stats-insight-title" id="statsInsightTitle">1-day streak</div>
+              <div class="stats-insight-sub" id="statsInsightSub">Keep playing tracks daily</div>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <!-- Top Artist (circular image) & Top Song (square cover) Showcase Cards matching reference -->
+      <div class="stats-showcase-grid">
+        <article class="stats-card stats-showcase-card">
+          <div class="stats-showcase-head">
+            <span class="stats-card-kicker">Top artist</span>
+            <span class="stats-chevron">›</span>
+          </div>
+          <div class="stats-showcase-name" id="statTopArtist">—</div>
+          <div class="stats-showcase-art-wrap">
+            <img class="stats-showcase-avatar" id="statTopArtistImg" src="" alt="" />
+          </div>
+          <div class="stats-showcase-sub" id="statTopArtistMeta">No plays yet</div>
+        </article>
+
+        <article class="stats-card stats-showcase-card">
+          <div class="stats-showcase-head">
+            <span class="stats-card-kicker">Top song</span>
+            <span class="stats-chevron">›</span>
+          </div>
+          <div class="stats-showcase-name" id="statTopSong">—</div>
+          <div class="stats-showcase-art-wrap">
+            <img class="stats-showcase-cover" id="statTopSongImg" src="" alt="" />
+          </div>
+          <div class="stats-showcase-sub" id="statTopSongMeta">No plays yet</div>
+        </article>
+      </div>
+
+      <!-- Ranked Most Played Songs & Artists with cover thumbnails -->
+      <div class="stats-ranked-grid">
+        <article class="stats-card">
+          <h3>Most Played Music</h3>
+          <div class="ranked-list" id="topSongsChart"></div>
+        </article>
+
+        <article class="stats-card">
+          <h3>Most Played Artists</h3>
+          <div class="ranked-list" id="topArtistsChart"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Slide-over Playlist / Queue Drawer -->
+    <aside class="queue-drawer" id="queueDrawer" aria-hidden="true">
+      <div class="drawer-header">
+        <div>
+          <h2>Playlist</h2>
+          <span class="drawer-count" id="queueCount">0 tracks</span>
+        </div>
+        <button class="icon-btn" id="btnCloseQueue" title="Close playlist">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+      <ul class="queue-list" id="queueList"></ul>
+    </aside>
+
+    <!-- Lyric Offset / Options Popover -->
+    <div class="options-popover hidden" id="optionsPopover">
+      <div class="popover-row">
+        <span>Lyric Offset</span>
+        <div class="offset-controls">
+          <button id="btnOffsetMinus">-0.5s</button>
+          <span id="offsetValue">0.0s</span>
+          <button id="btnOffsetPlus">+0.5s</button>
+        </div>
+      </div>
+      <div class="popover-row">
+        <span>Disc Spin Speed</span>
+        <input type="range" id="spinSpeedSlider" min="0.4" max="2.0" step="0.1" value="1.0" />
+      </div>
+      <div class="popover-row">
+        <span>Visualizer Reactivity</span>
+        <input type="range" id="vizGainSlider" min="0.4" max="2.0" step="0.1" value="1.1" />
+      </div>
+      <div class="popover-row">
+        <span>Playback Speed</span>
+        <select id="speedSelect" class="song-playlist-select">
+          <option value="0.75">0.75x</option>
+          <option value="1" selected>1.0x</option>
+          <option value="1.25">1.25x</option>
+          <option value="1.5">1.5x</option>
+        </select>
+      </div>
+      <div class="popover-row">
+        <span>Sleep Timer</span>
+        <select id="sleepTimerSelect" class="song-playlist-select">
+          <option value="0" selected>Off</option>
+          <option value="15">15 min</option>
+          <option value="30">30 min</option>
+          <option value="45">45 min</option>
+          <option value="60">60 min</option>
+        </select>
+      </div>
+      <div class="popover-row">
+        <span>SponsorBlock Skip</span>
+        <input type="checkbox" id="chkSponsorBlock" checked />
+      </div>
+      <div class="popover-row">
+        <span>YT Music Auto Radio</span>
+        <input type="checkbox" id="chkYtmRadio" checked />
+      </div>
+      <div class="popover-row">
+        <span>10-Band Equalizer</span>
+        <button class="icon-pill mini-pill" id="btnOpenEq">Open EQ</button>
+      </div>
+      <div class="popover-row">
+        <span>Save Audio File</span>
+        <button class="icon-pill mini-pill" id="btnExportAudio">Download File</button>
+      </div>
+    </div>
+
+    <!-- 10-Band Equalizer Modal -->
+    <div class="modal-backdrop hidden" id="eqModal">
+      <div class="modal-card eq-card" role="dialog" aria-modal="true" aria-labelledby="eqModalTitle">
+        <div class="modal-header">
+          <h2 id="eqModalTitle">Equalizer</h2>
+          <div class="eq-header-tools">
+            <select id="eqPresetSelect" class="song-playlist-select"></select>
+            <button class="icon-pill mini-pill" id="btnResetEq">Reset</button>
+            <button class="icon-btn" id="btnCloseEqModal" title="Close">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <line x1="18" y1="6" x2="6" y2="18"/>
+                <line x1="6" y1="6" x2="18" y2="18"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="eq-bands" id="eqBands"></div>
+      </div>
+    </div>
+
+    <!-- Desktop Settings & Engine Modal -->
+    <div class="modal-backdrop hidden" id="settingsModal">
+      <div class="modal-card settings-card" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+        <div class="modal-header">
+          <div>
+            <h2 id="settingsModalTitle">Desktop Settings</h2>
+            <p class="settings-subtitle" id="settingsBackendUrl">Local Rust engine</p>
+          </div>
+          <div class="eq-header-tools">
+            <button class="icon-pill mini-pill" id="btnRefreshTools" type="button" title="Refresh engine and tool status">Refresh</button>
+            <button class="icon-btn" id="btnCloseSettingsModal" type="button" title="Close">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <line x1="18" y1="6" x2="6" y2="18"/>
+                <line x1="6" y1="6" x2="18" y2="18"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-body">
+          <section class="settings-section">
+            <div class="settings-section-title">Audio &amp; Engine Status</div>
+            <div class="status-pills-grid">
+              <div class="status-pill-card">
+                <span class="status-dot" id="statusBackendDot"></span>
+                <div class="status-pill-meta">
+                  <span class="status-pill-label">Rust Backend</span>
+                  <span class="status-pill-value" id="statusBackendText">Checking...</span>
+                </div>
+              </div>
+              <div class="status-pill-card">
+                <span class="status-dot" id="statusYtdlpDot"></span>
+                <div class="status-pill-meta">
+                  <span class="status-pill-label">yt-dlp</span>
+                  <span class="status-pill-value" id="statusYtdlpText">Checking...</span>
+                </div>
+              </div>
+              <div class="status-pill-card">
+                <span class="status-dot" id="statusFfmpegDot"></span>
+                <div class="status-pill-meta">
+                  <span class="status-pill-label">ffmpeg</span>
+                  <span class="status-pill-value" id="statusFfmpegText">Checking...</span>
+                </div>
+              </div>
+            </div>
+            <div class="settings-inline-actions">
+              <button class="icon-pill accent-pill" id="btnInstallYtdlp" type="button">
+                <span class="btn-spinner hidden" id="ytdlpSpinner" aria-hidden="true"></span>
+                <span id="ytdlpBtnLabel">Install / Update yt-dlp</span>
+              </button>
+              <span class="settings-note" id="ytdlpInstallStatus"></span>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <div class="settings-section-title">Storage &amp; Folders</div>
+            <div class="settings-row settings-row-stack">
+              <span class="settings-row-label">Download Directory</span>
+              <code class="settings-path" id="settingsDownloadDir">Default app downloads folder</code>
+            </div>
+            <div class="settings-inline-actions">
+              <button class="icon-pill" id="btnChooseDownloadDir" type="button">Choose Folder</button>
+              <button class="icon-pill" id="btnOpenDownloads" type="button">Open Downloads</button>
+              <button class="icon-pill" id="btnOpenDataDir" type="button">Open App Data</button>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <div class="settings-section-title">Playback &amp; Window</div>
+            <label class="settings-row settings-toggle-row" for="chkCloseToTray">
+              <div class="settings-row-copy">
+                <span class="settings-row-label">Close to system tray</span>
+                <span class="settings-row-desc">Keep playback running when closing the window</span>
+              </div>
+              <span class="toggle-switch">
+                <input type="checkbox" id="chkCloseToTray" checked />
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+            <label class="settings-row settings-toggle-row" for="chkAutoTranslate">
+              <div class="settings-row-copy">
+                <span class="settings-row-label">Auto-translate lyrics</span>
+                <span class="settings-row-desc">Automatically fetch secondary translation lines</span>
+              </div>
+              <span class="toggle-switch">
+                <input type="checkbox" id="chkAutoTranslate" checked />
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+            <div class="settings-row">
+              <div class="settings-row-copy">
+                <span class="settings-row-label">Audio Quality</span>
+                <span class="settings-row-desc">Preferred format for online streaming &amp; downloads</span>
+              </div>
+              <select id="selectAudioQuality" class="song-playlist-select settings-select">
+                <option value="best_m4a">Best M4A (AAC)</option>
+                <option value="best_audio">Best Audio</option>
+                <option value="opus_high">Opus High</option>
+              </select>
+            </div>
+            <div class="settings-inline-actions">
+              <button class="icon-pill accent-pill" id="btnSaveSettings" type="button">Save Settings</button>
+              <span class="settings-note" id="settingsSaveStatus"></span>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <div class="settings-section-title">Data Backup</div>
+            <p class="settings-row-desc">Sync custom playlists, listening stats, favorites &amp; search history to disk (<code>state.json</code>).</p>
+            <div class="settings-inline-actions">
+              <button class="icon-pill" id="btnSaveBackup" type="button">Save Backup to Disk</button>
+              <button class="icon-pill" id="btnRestoreBackup" type="button">Restore Backup</button>
+              <span class="settings-note" id="backupStatus"></span>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- Floating Desktop Toast Notifications -->
+    <div class="toast-container" id="toastContainer" aria-live="polite" aria-atomic="false"></div>
+
+    <!-- Drag & Drop Overlay -->
+    <div class="drop-overlay hidden" id="dropOverlay">
+      <div class="drop-card">
+        <p>Drop audio tracks or .lrc lyrics</p>
+        <span>Cover art, palette &amp; synced lyrics load automatically</span>
+      </div>
+    </div>
+  </main>
+
+  <input type="file" id="fileInput" class="sr-only-input" multiple accept="audio/*,.mp3,.flac,.wav,.ogg,.m4a,.aac,.opus,.lrc,.txt" />
+  <input type="file" id="folderInput" class="sr-only-input" webkitdirectory directory multiple />
+  <input type="file" id="lrcInput" class="sr-only-input" accept=".lrc,.txt" />
+
+  <script>
+    window.addEventListener('error', function (e) {
+      var hint = document.getElementById('dropHint');
+      if (hint) hint.textContent = 'Error: ' + (e.message || 'Script failed');
+    });
+    (function () {
+      var isTauri = Boolean(
+        window.__TAURI_INTERNALS__ ||
+        (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) ||
+        window.location.protocol === 'tauri:' ||
+        window.location.hostname === 'tauri.localhost'
+      );
+      if (!isTauri && (window.location.protocol === 'http:' || window.location.protocol === 'https:')) {
+        setInterval(function () {
+          fetch('/_heartbeat', { cache: 'no-store' }).catch(function () {});
+        }, 4000);
+      }
+    })();
+  </script>
+  <script defer src="js/desktop-bridge.js"></script>
+  <script defer src="js/color-extractor.js"></script>
+  <script defer src="js/metadata-parser.js"></script>
+  <script defer src="js/demo-tracks.js"></script>
+  <script defer src="js/visualizer.js"></script>
+  <script defer src="js/offline-store.js"></script>
+  <script defer src="js/simpmusic-features.js"></script>
+  <script defer src="js/stats-tracker.js"></script>
+  <script defer src="js/app.js"></script>
+</body>
+</html>

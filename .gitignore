@@ -1,0 +1,21 @@
+# Rust / Tauri build artifacts
+src-tauri/target/
+src-tauri/gen/
+dist/
+
+# Node / frontend tooling
+node_modules/
+
+# Runtime downloads & local caches
+downloads/
+
+# Logs & temp files
+*.log
+*.swp
+
+# Environment & secrets
+.env
+
+# OS metadata
+.DS_Store
+Thumbs.db
