@@ -180,8 +180,6 @@ async fn resolve_via_ytdlp(ytdlp_path: &Path, vid: &str) -> anyhow::Result<Resol
         "--no-cache-dir",
         "-f",
         "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-        "--extractor-args",
-        "youtube:player_client=android,ios,tv_simply",
         &url,
     ])
     .stdin(Stdio::null())
