@@ -254,6 +254,7 @@ code,
   height: 100%;
   min-height: 0;
   gap: clamp(18px, 3vh, 30px);
+  contain: layout paint style;
 }
 
 .disc-stage {
@@ -264,6 +265,17 @@ code,
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  contain: layout style;
+}
+
+.disc-stage::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  box-shadow: 0 22px 46px rgba(0, 0, 0, 0.56);
+  pointer-events: none;
+  z-index: 0;
 }
 
 .visualizer-canvas {
@@ -295,9 +307,7 @@ code,
   padding: 16px;
   background:
     radial-gradient(circle at 50% 50%, #10141b 54%, #1b222d 62%, #0a0d12 72%, #181f29 84%, #0b0f14 100%);
-  box-shadow:
-    0 24px 54px rgba(0, 0, 0, 0.58),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.11);
+  border: 1px solid rgba(255, 255, 255, 0.11);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -338,10 +348,7 @@ code,
   height: 78%;
   border-radius: 50%;
   overflow: hidden;
-  transform: translateZ(0);
-  box-shadow:
-    0 0 0 2px rgba(255, 255, 255, 0.14),
-    0 8px 24px rgba(0, 0, 0, 0.45);
+  border: 2px solid rgba(255, 255, 255, 0.14);
 }
 
 .cover-image {
@@ -349,7 +356,6 @@ code,
   height: 100%;
   object-fit: cover;
   display: block;
-  transform: translateZ(0);
 }
 
 .disc-sheen {
@@ -380,7 +386,6 @@ code,
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
 }
 
 .disc-spindle-hole {
@@ -1904,6 +1909,7 @@ code,
   display: flex;
   flex-direction: column;
   position: relative;
+  contain: layout paint style;
 }
 
 .lyrics-viewport {
@@ -1914,24 +1920,7 @@ code,
   -ms-overflow-style: none;
   padding: 22vh 12px 32vh 4px;
   scroll-behavior: smooth;
-  mask-image: linear-gradient(
-    to bottom,
-    transparent 0%,
-    rgba(0, 0, 0, 0.55) 14%,
-    #000000 32%,
-    #000000 68%,
-    rgba(0, 0, 0, 0.58) 86%,
-    transparent 100%
-  );
-  -webkit-mask-image: linear-gradient(
-    to bottom,
-    transparent 0%,
-    rgba(0, 0, 0, 0.55) 14%,
-    #000000 32%,
-    #000000 68%,
-    rgba(0, 0, 0, 0.58) 86%,
-    transparent 100%
-  );
+  contain: layout paint;
 }
 
 .lyrics-viewport::-webkit-scrollbar {
@@ -1951,10 +1940,9 @@ code,
   border-radius: 10px;
   transform-origin: left center;
   transition:
-    opacity 0.42s cubic-bezier(0.22, 1, 0.36, 1),
-    transform 0.42s cubic-bezier(0.22, 1, 0.36, 1),
-    filter 0.42s ease,
-    color 0.35s ease;
+    opacity 0.36s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.36s cubic-bezier(0.22, 1, 0.36, 1),
+    color 0.28s ease;
   opacity: 0.34;
   transform: scale(0.985);
 }
@@ -1985,7 +1973,7 @@ code,
 .lyric-line.active .lyric-primary {
   font-weight: 700;
   color: #ffffff;
-  text-shadow: 0 0 28px var(--accent-soft);
+  text-shadow: 0 0 12px var(--accent-soft);
 }
 
 .lyric-secondary {

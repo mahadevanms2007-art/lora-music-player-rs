@@ -72,7 +72,7 @@ class DiscVisualizer {
 
   resize() {
     const rect = this.canvas.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.25);
     this.width = rect.width;
     this.height = rect.height;
     this.discRadius = this.discElement.offsetWidth ? this.discElement.offsetWidth / 2 : this.width * 0.28;

@@ -345,18 +345,26 @@ function ensureAudioGraph() {
 
 const visualizer = new DiscVisualizer(els.visualizerCanvas, els.discPlatter);
 let rafId = null;
+let tickTimerId = null;
 let vizSettled = false;
 let lastVizTime = 0;
 let lastRenderedAngle = -1;
 let lastHaloScale = -1;
+let lastProgressPct = -1;
+let lastTimeCurStr = '';
+let lastTimeTotStr = '';
 
 function scheduleTick(forceViz = false) {
   if (forceViz) {
     vizSettled = false;
     lastVizTime = 0;
+    if (tickTimerId !== null) {
+      clearTimeout(tickTimerId);
+      tickTimerId = null;
+    }
   }
   if (document.hidden) return;
-  if (rafId !== null) return;
+  if (rafId !== null || tickTimerId !== null) return;
   state.lastFrameTime = performance.now();
   rafId = requestAnimationFrame(tick);
 }
@@ -1531,12 +1539,27 @@ function updateProgressUI() {
   const dur = getPlaybackDuration();
   const cur = getPlaybackTime();
   const pct = dur > 0 ? Math.min(100, (cur / dur) * 100) : 0;
+  const roundedPct = Math.round(pct * 10) / 10;
 
-  els.progressFill.style.width = `${pct}%`;
-  els.progressThumb.style.left = `${pct}%`;
-  els.progressTrack.setAttribute('aria-valuenow', String(Math.round(pct)));
-  els.timeCurrent.textContent = formatTime(cur);
-  els.timeTotal.textContent = formatTime(dur);
+  if (roundedPct !== lastProgressPct) {
+    lastProgressPct = roundedPct;
+    els.progressFill.style.width = `${roundedPct}%`;
+    els.progressThumb.style.left = `${roundedPct}%`;
+    const intPct = Math.round(roundedPct);
+    if (els.progressTrack.getAttribute('aria-valuenow') !== String(intPct)) {
+      els.progressTrack.setAttribute('aria-valuenow', String(intPct));
+    }
+  }
+  const curStr = formatTime(cur);
+  if (curStr !== lastTimeCurStr) {
+    lastTimeCurStr = curStr;
+    els.timeCurrent.textContent = curStr;
+  }
+  const totStr = formatTime(dur);
+  if (totStr !== lastTimeTotStr) {
+    lastTimeTotStr = totStr;
+    els.timeTotal.textContent = totStr;
+  }
 }
 
 function seekFromPointer(clientX) {
@@ -1702,10 +1725,11 @@ async function importNativeEntries(entries, sourceLabel = '') {
   appendImportedTracks(newTracks);
 }
 
-// Main render loop: sleeps completely when paused & settled so idle CPU stays near 0%.
+// Main render loop: sleeps when idle & caps normal playback at ~30fps (disc) / ~20fps (visualizer)
+// so 120Hz/144Hz monitors don't hammer WebKitGTK's main thread.
 function tick(now) {
   rafId = null;
-  const dt = Math.min(0.05, Math.max(0, (now - state.lastFrameTime) / 1000));
+  const dt = Math.min(0.1, Math.max(0, (now - state.lastFrameTime) / 1000));
   state.lastFrameTime = now;
 
   // Silence scratch sound immediately if user pauses hand on the platter
@@ -1718,13 +1742,13 @@ function tick(now) {
   if (renderVisuals) {
     if (state.isPlaying && !state.isScratching) {
       state.discAngle = (state.discAngle + dt * 26 * state.spinSpeed) % 360;
-      if (Math.abs(state.discAngle - lastRenderedAngle) >= 0.05) {
+      if (Math.abs(state.discAngle - lastRenderedAngle) >= 0.25) {
         lastRenderedAngle = state.discAngle;
-        els.discPlatter.style.transform = `rotate(${state.discAngle.toFixed(2)}deg)`;
+        els.discPlatter.style.transform = `rotate(${state.discAngle.toFixed(1)}deg)`;
       }
     }
 
-    if (!vizSettled && (now - lastVizTime >= 30 || !activeViz)) {
+    if (!vizSettled && (now - lastVizTime >= 50 || !activeViz)) {
       lastVizTime = now;
       if (analyser && freqData && activeViz) {
         analyser.getByteFrequencyData(freqData);
@@ -1734,7 +1758,7 @@ function tick(now) {
       vizSettled = Boolean(res?.settled);
       if (els.discHalo) {
         const scale = 1 + energy * 0.12;
-        if (Math.abs(scale - lastHaloScale) >= 0.004) {
+        if (Math.abs(scale - lastHaloScale) >= 0.008) {
           lastHaloScale = scale;
           els.discHalo.style.transform = `scale(${scale.toFixed(3)})`;
         }
@@ -1768,7 +1792,16 @@ function tick(now) {
 
   const keepRunning = !document.hidden && (activeViz || (renderVisuals && !vizSettled));
   if (keepRunning) {
-    rafId = requestAnimationFrame(tick);
+    if (state.isScratching) {
+      rafId = requestAnimationFrame(tick);
+    } else {
+      tickTimerId = setTimeout(() => {
+        tickTimerId = null;
+        if (!document.hidden && rafId === null) {
+          rafId = requestAnimationFrame(tick);
+        }
+      }, renderVisuals ? 32 : 250);
+    }
   }
 }
 
