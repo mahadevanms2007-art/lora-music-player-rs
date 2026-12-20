@@ -1368,6 +1368,7 @@ async function loadTrack(index, autoPlay = false) {
   const track = state.tracks[index];
   state.sponsorSegments = [];
   state.lastSkippedSegmentKey = '';
+  state.lastAudioRecoveryKey = '';
   state.statsRecordedTrackId = null;
 
   // Update metadata immediately for snappy perceived load while stream URL resolves
@@ -2057,17 +2058,46 @@ audio.addEventListener('ended', () => {
     nextTrack(1);
   }
 });
-audio.addEventListener('error', () => {
-  if (!audio.getAttribute('src')) return;
+audio.addEventListener('error', async () => {
+  const curSrc = audio.getAttribute('src') || '';
+  if (!curSrc) return;
   const code = audio.error?.code;
-  const msg =
-    code === 4
-      ? 'Audio format/sink unavailable (on Linux install gst-plugins-good, gst-plugins-bad, gst-libav, gst-plugin-pipewire)'
-      : code === 3
-        ? 'Audio decode error — install GStreamer plugins (gst-plugins-good, gst-libav)'
-        : code === 2
-          ? 'Audio stream network error'
-          : 'Audio playback error';
+  const detail = String(audio.error?.message || '').trim();
+  const track = getCurrentTrack();
+  const vid = track?.videoId || (String(track?.id || '').startsWith('ytm-') ? String(track.id).slice(4) : '');
+
+  // Auto-recover once if a blob: or stale stream URL fails on a YouTube Music track
+  if (vid && state.lastAudioRecoveryKey !== `${track.id}:${curSrc}`) {
+    state.lastAudioRecoveryKey = `${track.id}:${curSrc}`;
+    try {
+      const res = await SimpMusic.resolveYtmStream(vid);
+      if (res?.audioUrl && res.audioUrl !== curSrc && getCurrentTrack()?.id === track.id) {
+        track.audioUrl = res.audioUrl;
+        track.fileExt = res.fileExt || track.fileExt || 'm4a';
+        audio.src = res.audioUrl;
+        audio.load();
+        if (state.isPlaying) {
+          await audio.play().catch(() => {});
+        }
+        return;
+      }
+    } catch {
+      // Fall through to surfacing the real playback error below
+    }
+  }
+
+  let msg;
+  if (detail) {
+    msg = `Playback error (${code || '?'}): ${detail}`;
+  } else if (code === 4) {
+    msg = 'Audio source not supported or unavailable (check GStreamer plugins or re-download track)';
+  } else if (code === 3) {
+    msg = 'Audio decode error — install GStreamer plugins (gst-plugins-good, gst-libav)';
+  } else if (code === 2) {
+    msg = 'Audio stream network error';
+  } else {
+    msg = 'Audio playback error';
+  }
   const hint = document.getElementById('dropHint');
   if (hint) hint.textContent = msg;
   showToast(msg, 'error');
@@ -2358,9 +2388,12 @@ async function refreshOfflineLibrary() {
     [...state.libraryTracks, ...state.tracks].forEach((t) => {
       const hit = savedMap.get(t.id);
       if (hit) {
-        t.audioUrl = hit.audioUrl;
+        if (hit.audioUrl && (!t.audioUrl || !/\/downloads\//i.test(t.audioUrl) || /\/downloads\//i.test(hit.audioUrl))) {
+          t.audioUrl = hit.audioUrl;
+        }
         t.fileExt = hit.fileExt;
         t.hasOfflineAudio = true;
+        if (!t.videoId && hit.videoId) t.videoId = hit.videoId;
         if (!t.coverUrl && hit.coverUrl) t.coverUrl = hit.coverUrl;
         if ((!t.lyrics || t.lyrics.length === 0) && hit.lyrics?.length) t.lyrics = hit.lyrics;
       }

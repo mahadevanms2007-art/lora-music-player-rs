@@ -86,6 +86,52 @@ function getBackendTrackKey(track) {
   return '';
 }
 
+function safeTrackKey(raw) {
+  const cleaned = String(raw || 'track')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 80);
+  return cleaned || 'track';
+}
+
+async function urlExistsHead(url) {
+  if (!url) return false;
+  try {
+    const res = await fetch(url, { method: 'HEAD' });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveBackendCachedUrl(row) {
+  const desktop = window.LoraDesktop;
+  if (!desktop?.apiUrl) return '';
+  const candidates = [];
+  if (row.backendAudioPath && typeof row.backendAudioPath === 'string') {
+    candidates.push(row.backendAudioPath);
+  }
+  const key = getBackendTrackKey(row);
+  if (key) {
+    const ext = String(row.fileExt || 'm4a').replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'm4a';
+    candidates.push(`/downloads/${safeTrackKey(key)}.${ext}`);
+    if (ext !== 'm4a') candidates.push(`/downloads/${safeTrackKey(key)}.m4a`);
+  }
+  const seen = new Set();
+  for (const path of candidates) {
+    if (!path || seen.has(path)) continue;
+    seen.add(path);
+    try {
+      const resolved = await desktop.apiUrl(path);
+      if (resolved && (await urlExistsHead(resolved))) {
+        return resolved;
+      }
+    } catch {
+      // Continue trying fallback candidates
+    }
+  }
+  return '';
+}
+
 async function fetchBackendAudio(track) {
   const desktop = getDesktop();
   const payload = {
@@ -103,9 +149,19 @@ async function fetchBackendAudio(track) {
     throw new Error(data?.error || 'Download did not return an audio URL');
   }
   const resolvedUrl = await desktop.apiUrl(data.audioUrl);
-  const blob = await urlToBlob(resolvedUrl);
-  if (!blob) throw new Error('Failed to read downloaded audio stream');
-  return { blob, fileExt: data.fileExt || 'm4a', audioUrl: resolvedUrl };
+  // In Tauri desktop, serve persistently cached files directly from the Rust HTTP Range server
+  // instead of duplicating 4-90 MB into IndexedDB and playing via blob:tauri://localhost/...
+  let blob = null;
+  if (!desktop.isTauri()) {
+    blob = await urlToBlob(resolvedUrl);
+    if (!blob) throw new Error('Failed to read downloaded audio stream');
+  }
+  return {
+    blob,
+    fileExt: data.fileExt || 'm4a',
+    audioUrl: resolvedUrl,
+    backendAudioPath: data.audioUrl,
+  };
 }
 
 async function saveTrackOffline(track) {
@@ -113,21 +169,31 @@ async function saveTrackOffline(track) {
 
   const desktop = getDesktop();
   let audioBlob = null;
+  let backendAudioPath = '';
   let fileExt = track.fileExt || 'wav';
   const rawAudioUrl = String(track.audioUrl || '');
 
   if (rawAudioUrl && rawAudioUrl.startsWith('/downloads/')) {
+    backendAudioPath = rawAudioUrl;
     const resolved = await desktop.apiUrl(rawAudioUrl);
-    audioBlob = await urlToBlob(resolved);
+    track.audioUrl = resolved;
+    if (!desktop.isTauri()) audioBlob = await urlToBlob(resolved);
   } else if (rawAudioUrl && isLocalLoopbackHttp(rawAudioUrl)) {
     if (isProxyStreamUrl(rawAudioUrl) && track.source === 'ytm') {
       const dl = await fetchBackendAudio(track);
       audioBlob = dl.blob;
       fileExt = dl.fileExt;
-      track.audioUrl = URL.createObjectURL(audioBlob);
+      backendAudioPath = dl.backendAudioPath;
+      track.audioUrl = dl.audioUrl;
       track.fileExt = fileExt;
       track.hasOfflineAudio = true;
-    } else if (isBackendDownloadUrl(rawAudioUrl) || /\/api\/local-file\//i.test(rawAudioUrl)) {
+    } else if (isBackendDownloadUrl(rawAudioUrl)) {
+      const m = rawAudioUrl.match(/(\/downloads\/[^?#]+)/i);
+      if (m) backendAudioPath = m[1];
+      const resolved = await desktop.apiUrl(rawAudioUrl);
+      track.audioUrl = resolved;
+      if (!desktop.isTauri()) audioBlob = await urlToBlob(resolved);
+    } else if (/\/api\/local-file\//i.test(rawAudioUrl)) {
       const resolved = await desktop.apiUrl(rawAudioUrl);
       audioBlob = await urlToBlob(resolved);
     }
@@ -137,20 +203,23 @@ async function saveTrackOffline(track) {
     audioBlob = await urlToBlob(rawAudioUrl);
   }
 
-  if (!audioBlob && track.source === 'ytm') {
+  if (!audioBlob && !backendAudioPath && track.source === 'ytm') {
     const dl = await fetchBackendAudio(track);
     audioBlob = dl.blob;
     fileExt = dl.fileExt;
-    track.audioUrl = URL.createObjectURL(audioBlob);
+    backendAudioPath = dl.backendAudioPath;
+    track.audioUrl = dl.audioUrl;
     track.fileExt = fileExt;
     track.hasOfflineAudio = true;
   }
 
   const coverBlob = await coverUrlToBlob(track.coverUrl);
+  const hasAudio = Boolean(audioBlob || backendAudioPath);
 
   const record = {
     id: track.id,
-    source: audioBlob ? 'offline' : track.source || 'local',
+    source: hasAudio ? 'offline' : track.source || 'local',
+    videoId: track.videoId || (String(track.id).startsWith('ytm-') ? String(track.id).slice(4) : ''),
     uri: track.uri || '',
     title: track.title || 'Unknown Track',
     artist: track.artist || 'Unknown Artist',
@@ -160,8 +229,9 @@ async function saveTrackOffline(track) {
     liked: Boolean(track.liked),
     lyrics: Array.isArray(track.lyrics) ? track.lyrics : [],
     audioBlob,
+    backendAudioPath,
     coverBlob,
-    hasOfflineAudio: Boolean(audioBlob),
+    hasOfflineAudio: hasAudio,
     savedAt: Date.now(),
   };
 
@@ -197,22 +267,34 @@ async function getAllOfflineTracks() {
   });
   db.close();
 
-  return rows.map((row) => ({
-    id: row.id,
-    source: row.audioBlob ? 'offline' : row.source || 'offline',
-    uri: row.uri || '',
-    title: row.title,
-    artist: row.artist,
-    album: row.album || '',
-    fileExt: row.fileExt || 'wav',
-    durationSec: row.durationSec || 0,
-    liked: Boolean(row.liked),
-    lyrics: Array.isArray(row.lyrics) ? row.lyrics : [],
-    coverUrl: row.coverBlob ? URL.createObjectURL(row.coverBlob) : '',
-    audioUrl: row.audioBlob ? URL.createObjectURL(row.audioBlob) : '',
-    hasOfflineAudio: Boolean(row.audioBlob),
-    savedAt: row.savedAt || 0,
-  }));
+  return Promise.all(
+    rows.map(async (row) => {
+      // Prefer Rust HTTP Range /downloads/ URL over blob:tauri://localhost/... on desktop
+      const backendUrl = await resolveBackendCachedUrl(row);
+      const audioUrl = backendUrl || (row.audioBlob ? URL.createObjectURL(row.audioBlob) : '');
+      const hasAudio = Boolean(audioUrl);
+      const inferredVid =
+        row.videoId || (String(row.id || '').startsWith('ytm-') ? String(row.id).slice(4) : '');
+      return {
+        id: row.id,
+        source: hasAudio ? 'offline' : row.source || 'offline',
+        videoId: inferredVid,
+        uri: row.uri || '',
+        title: row.title,
+        artist: row.artist,
+        album: row.album || '',
+        fileExt: row.fileExt || 'm4a',
+        durationSec: row.durationSec || 0,
+        liked: Boolean(row.liked),
+        lyrics: Array.isArray(row.lyrics) ? row.lyrics : [],
+        coverUrl: row.coverBlob ? URL.createObjectURL(row.coverBlob) : '',
+        audioUrl,
+        backendAudioPath: row.backendAudioPath || '',
+        hasOfflineAudio: hasAudio,
+        savedAt: row.savedAt || 0,
+      };
+    })
+  );
 }
 
 async function saveCustomPlaylists(playlists) {
