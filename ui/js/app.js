@@ -344,6 +344,27 @@ function ensureAudioGraph() {
 }
 
 const visualizer = new DiscVisualizer(els.visualizerCanvas, els.discPlatter);
+let rafId = null;
+let vizSettled = false;
+let lastVizTime = 0;
+let lastRenderedAngle = -1;
+let lastHaloScale = -1;
+
+function scheduleTick(forceViz = false) {
+  if (forceViz) {
+    vizSettled = false;
+    lastVizTime = 0;
+  }
+  if (document.hidden) return;
+  if (rafId !== null) return;
+  state.lastFrameTime = performance.now();
+  rafId = requestAnimationFrame(tick);
+}
+
+visualizer.setOnResize(() => scheduleTick(true));
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) scheduleTick(true);
+});
 
 function formatTime(sec) {
   if (!Number.isFinite(sec) || sec < 0) return '00:00';
@@ -462,6 +483,7 @@ async function applyTrackPalette(coverUrl) {
     applyPalette(palette);
     state.accentHex = palette.accent;
     visualizer.setAccent(palette.accentRgb);
+    scheduleTick(true);
   } catch {
     // Keep existing palette if image sampling fails
   }
@@ -589,7 +611,12 @@ function switchTab(tab) {
   els.viewDashboard.classList.toggle('hidden', !isDash);
   els.viewLibrary.classList.toggle('hidden', !isLib);
   els.viewStats.classList.toggle('hidden', !isStats);
-  if (isNow) requestAnimationFrame(() => visualizer.resize());
+  if (isNow) {
+    requestAnimationFrame(() => {
+      visualizer.resize();
+      scheduleTick(true);
+    });
+  }
   if (isDash) renderDashboardView(false);
   if (isLib) renderLibrary();
   if (isStats) renderStatsView();
@@ -1480,6 +1507,7 @@ async function togglePlay(forcePlay = null) {
   updatePlayButton();
   renderQueue();
   syncNowPlayingMeta();
+  scheduleTick(true);
 }
 
 function nextTrack(step = 1) {
@@ -1674,9 +1702,10 @@ async function importNativeEntries(entries, sourceLabel = '') {
   appendImportedTracks(newTracks);
 }
 
-// Main render loop: disc spin + radial visualizer + lyric sync
+// Main render loop: sleeps completely when paused & settled so idle CPU stays near 0%.
 function tick(now) {
-  const dt = Math.min(0.05, (now - state.lastFrameTime) / 1000);
+  rafId = null;
+  const dt = Math.min(0.05, Math.max(0, (now - state.lastFrameTime) / 1000));
   state.lastFrameTime = now;
 
   // Silence scratch sound immediately if user pauses hand on the platter
@@ -1684,20 +1713,32 @@ function tick(now) {
     scratchMasterGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.025);
   }
 
+  const activeViz = state.isPlaying || state.isScratching;
   const renderVisuals = !document.hidden && state.activeTab === 'now-playing';
   if (renderVisuals) {
     if (state.isPlaying && !state.isScratching) {
       state.discAngle = (state.discAngle + dt * 26 * state.spinSpeed) % 360;
-      els.discPlatter.style.transform = `rotate(${state.discAngle.toFixed(2)}deg)`;
+      if (Math.abs(state.discAngle - lastRenderedAngle) >= 0.05) {
+        lastRenderedAngle = state.discAngle;
+        els.discPlatter.style.transform = `rotate(${state.discAngle.toFixed(2)}deg)`;
+      }
     }
-    if (analyser && freqData) {
-      analyser.getByteFrequencyData(freqData);
-    }
-    const activeViz = state.isPlaying || state.isScratching;
-    const energy = visualizer.draw(freqData, activeViz) || 0;
-    if (els.discHalo) {
-      const scale = 1 + energy * 0.12;
-      els.discHalo.style.transform = `scale(${scale.toFixed(3)})`;
+
+    if (!vizSettled && (now - lastVizTime >= 30 || !activeViz)) {
+      lastVizTime = now;
+      if (analyser && freqData && activeViz) {
+        analyser.getByteFrequencyData(freqData);
+      }
+      const res = visualizer.draw(activeViz ? freqData : null, activeViz);
+      const energy = res?.energy || 0;
+      vizSettled = Boolean(res?.settled);
+      if (els.discHalo) {
+        const scale = 1 + energy * 0.12;
+        if (Math.abs(scale - lastHaloScale) >= 0.004) {
+          lastHaloScale = scale;
+          els.discHalo.style.transform = `scale(${scale.toFixed(3)})`;
+        }
+      }
     }
   }
 
@@ -1725,7 +1766,10 @@ function tick(now) {
     syncLyrics(false);
   }
 
-  requestAnimationFrame(tick);
+  const keepRunning = !document.hidden && (activeViz || (renderVisuals && !vizSettled));
+  if (keepRunning) {
+    rafId = requestAnimationFrame(tick);
+  }
 }
 
 // Interactive Turntable Vinyl Scratching on #discPlatter
@@ -1756,6 +1800,7 @@ els.discPlatter.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   ensureAudioGraph();
   state.isScratching = true;
+  scheduleTick(true);
   state.wasPlayingBeforeScratch = state.isPlaying;
   state.scratchVirtualTime = getPlaybackTime();
   state.scratchLastCommit = 0;
@@ -1915,6 +1960,7 @@ els.spinSpeedSlider.addEventListener('input', (e) => {
 
 els.vizGainSlider.addEventListener('input', (e) => {
   visualizer.setGain(parseFloat(e.target.value));
+  scheduleTick(true);
 });
 
 els.volumeSlider.addEventListener('input', (e) => {
@@ -3000,7 +3046,7 @@ async function boot() {
   }
 
   preloadYtmCharts();
-  requestAnimationFrame(tick);
+  scheduleTick(true);
 }
 
 boot();
