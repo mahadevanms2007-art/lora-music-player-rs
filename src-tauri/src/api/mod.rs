@@ -59,6 +59,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/translate", post(media_routes::api_translate))
         .route("/api/cover", get(media_routes::api_cover))
         .route("/api/download", post(media_routes::api_download))
+        .route("/api/spotify/import", post(media_routes::api_spotify_import))
         .route("/downloads/{filename}", get(media_routes::serve_download))
         .route("/api/tools/status", get(system_routes::tools_status))
         .route(

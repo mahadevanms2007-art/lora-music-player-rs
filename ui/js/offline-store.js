@@ -297,14 +297,46 @@ async function getAllOfflineTracks() {
   );
 }
 
-async function saveCustomPlaylists(playlists) {
+async function saveCustomPlaylists(playlists, libraryTracks = []) {
+  const trackById = new Map();
+  if (Array.isArray(libraryTracks)) {
+    libraryTracks.forEach((t) => {
+      if (t && t.id) trackById.set(t.id, t);
+    });
+  }
+
   const clean = (playlists || [])
-    .filter((p) => !p.system && !p.spotifyId && !p.id.startsWith('sp-'))
-    .map((p) => ({
-      id: p.id,
-      name: p.name,
-      trackIds: Array.isArray(p.trackIds) ? p.trackIds : [],
-    }));
+    .filter((p) => !p.system && !p.spotifyId?.startsWith?.('legacy:'))
+    .map((p) => {
+      const ids = Array.isArray(p.trackIds) ? p.trackIds : [];
+      const tracks = [];
+      const existingTracks = Array.isArray(p.tracks) ? p.tracks : [];
+      const existingMap = new Map(existingTracks.filter((t) => t?.id).map((t) => [t.id, t]));
+      for (const id of ids) {
+        const t = trackById.get(id) || existingMap.get(id);
+        if (!t || (!t.videoId && t.source !== 'ytm' && t.source !== 'spotify')) continue;
+        tracks.push({
+          id: t.id,
+          source: t.source || 'ytm',
+          videoId: t.videoId || '',
+          uri: t.uri || '',
+          title: t.title || 'Unknown Track',
+          artist: t.artist || 'Unknown Artist',
+          album: t.album || '',
+          durationSec: t.durationSec || 0,
+          coverUrl: t.coverUrl || '',
+          fileExt: t.fileExt || 'm4a',
+        });
+      }
+      return {
+        id: p.id,
+        name: p.name,
+        sourceUrl: p.sourceUrl || '',
+        coverUrl: p.coverUrl || '',
+        trackIds: ids,
+        tracks,
+      };
+    });
 
   const db = await openDb();
   await new Promise((resolve, reject) => {

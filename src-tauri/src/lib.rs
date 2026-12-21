@@ -5,6 +5,7 @@ pub mod desktop;
 pub mod lyrics;
 pub mod media_keys;
 pub mod proxy_extras;
+pub mod spotify;
 pub mod state;
 pub mod storage;
 pub mod tray;

@@ -366,6 +366,38 @@ pub async fn serve_local_file(
     serve_file_with_range(&file_path, range_header).await
 }
 
+#[derive(Deserialize)]
+pub struct SpotifyImportRequest {
+    pub url: String,
+}
+
+pub async fn api_spotify_import(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SpotifyImportRequest>,
+) -> Response {
+    let url = req.url.trim();
+    if url.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Missing Spotify playlist URL" })),
+        )
+            .into_response();
+    }
+
+    match crate::spotify::import_and_match_playlist(&state, url).await {
+        Ok(playlist) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "playlist": playlist })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
 fn is_safe_filename(filename: &str) -> bool {
     if filename.is_empty()
         || filename.contains('/')

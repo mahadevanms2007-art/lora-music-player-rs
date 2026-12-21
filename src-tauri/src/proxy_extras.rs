@@ -22,6 +22,7 @@ const ALLOWED_COVER_DOMAINS: &[&str] = &[
     "ytimg.com",
     "youtube.com",
     "scdn.co",
+    "spotifycdn.com",
     "mzstatic.com",
     "deezer.com",
     "dzcdn.net",

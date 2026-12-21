@@ -134,6 +134,14 @@ const els = {
   libraryTitle: document.getElementById('libraryTitle'),
   libraryCount: document.getElementById('libraryCount'),
   btnNewPlaylist: document.getElementById('btnNewPlaylist'),
+  btnImportSpotify: document.getElementById('btnImportSpotify'),
+  spotifyImportModal: document.getElementById('spotifyImportModal'),
+  btnCloseSpotifyModal: document.getElementById('btnCloseSpotifyModal'),
+  spotifyUrlInput: document.getElementById('spotifyUrlInput'),
+  btnDoSpotifyImport: document.getElementById('btnDoSpotifyImport'),
+  spotifySpinner: document.getElementById('spotifySpinner'),
+  spotifyImportBtnLabel: document.getElementById('spotifyImportBtnLabel'),
+  spotifyImportStatus: document.getElementById('spotifyImportStatus'),
   btnDownloadPlaylist: document.getElementById('btnDownloadPlaylist'),
   btnExportAudio: document.getElementById('btnExportAudio'),
   btnShuffleAll: document.getElementById('btnShuffleAll'),
@@ -1273,7 +1281,7 @@ function renderLibrary() {
           } else {
             targetPl.trackIds.push(track.id);
           }
-          OfflineStore.saveCustomPlaylists(state.playlists).catch(() => {});
+          OfflineStore.saveCustomPlaylists(state.playlists, state.libraryTracks).catch(() => {});
           scheduleAutoBackup();
           renderLibrary();
         }
@@ -1677,7 +1685,7 @@ function appendImportedTracks(newTracks) {
   if (activePl && !activePl.system) {
     activePl.trackIds = activePl.trackIds || [];
     newTracks.forEach((t) => activePl.trackIds.push(t.id));
-    OfflineStore.saveCustomPlaylists(state.playlists).catch(() => {});
+    OfflineStore.saveCustomPlaylists(state.playlists, state.libraryTracks).catch(() => {});
     scheduleAutoBackup();
   }
   renderQueue();
@@ -2204,6 +2212,10 @@ function isEditableTarget(target) {
 
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    if (els.spotifyImportModal && !els.spotifyImportModal.classList.contains('hidden')) {
+      closeSpotifyModal();
+      return;
+    }
     if (els.settingsModal && !els.settingsModal.classList.contains('hidden')) {
       closeSettingsModal();
       return;
@@ -2322,7 +2334,7 @@ els.btnNewPlaylist.addEventListener('click', () => {
   const id = `pl-${Date.now()}`;
   state.playlists.push({ id, name: name.trim(), system: false, trackIds: [] });
   state.activePlaylistId = id;
-  OfflineStore.saveCustomPlaylists(state.playlists).catch(() => {});
+  OfflineStore.saveCustomPlaylists(state.playlists, state.libraryTracks).catch(() => {});
   scheduleAutoBackup();
   renderLibrary();
 });
@@ -2521,6 +2533,12 @@ if ('serviceWorker' in navigator) {
 async function runYtmSearch() {
   const q = els.ytmSearchInput.value.trim();
   if (!q) return;
+  const spotifyUrl = extractSpotifyCollectionUrl(q);
+  if (spotifyUrl) {
+    els.ytmSearchInput.value = '';
+    await importSpotifyPlaylist(spotifyUrl);
+    return;
+  }
   StatsTracker.recordSearchQuery(q);
   scheduleAutoBackup();
   state.dashboardData = null;
@@ -2657,6 +2675,158 @@ els.ytmSearchInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') runYtmSearch();
 });
 
+// Spotify Playlist Link Detection & Import (copy-paste anywhere or via modal)
+const SPOTIFY_COLLECTION_RE = /(?:https?:\/\/open\.spotify\.com\/(?:intl-[a-z-]+\/)?(?:embed\/)?(?:playlist|album)\/[A-Za-z0-9]{10,40}[^\s]*|spotify:(?:playlist|album):[A-Za-z0-9]{10,40})/i;
+let spotifyImporting = false;
+
+function extractSpotifyCollectionUrl(text) {
+  const m = String(text || '').match(SPOTIFY_COLLECTION_RE);
+  return m ? m[0].trim() : '';
+}
+
+function hydrateImportedPlaylistTracks(pl) {
+  const snapList = Array.isArray(pl?.tracks) ? pl.tracks : [];
+  if (snapList.length === 0) return;
+  const existingMap = new Map(state.libraryTracks.map((t) => [t.id, t]));
+  snapList.forEach((raw) => {
+    if (!raw?.id) return;
+    if (!existingMap.has(raw.id)) {
+      const entry = {
+        id: raw.id,
+        source: raw.source || (raw.videoId ? 'ytm' : 'spotify'),
+        videoId: raw.videoId || '',
+        uri: raw.uri || '',
+        title: raw.title || 'Unknown Track',
+        artist: raw.artist || 'Unknown Artist',
+        album: raw.album || pl.name || '',
+        durationSec: raw.durationSec || 0,
+        coverUrl: raw.coverUrl || pl.coverUrl || '',
+        fileExt: raw.fileExt || 'm4a',
+        lyrics: [],
+        liked: state.favoriteIds.has(raw.id),
+      };
+      state.libraryTracks.push(entry);
+      existingMap.set(entry.id, entry);
+    }
+  });
+}
+
+function openSpotifyModal(prefill = '') {
+  if (!els.spotifyImportModal) return;
+  els.spotifyImportModal.classList.remove('hidden');
+  if (prefill && els.spotifyUrlInput) els.spotifyUrlInput.value = prefill;
+  setInlineNote(els.spotifyImportStatus, '');
+  setTimeout(() => els.spotifyUrlInput?.focus(), 20);
+}
+
+function closeSpotifyModal() {
+  els.spotifyImportModal?.classList.add('hidden');
+}
+
+async function importSpotifyPlaylist(rawUrl) {
+  const url = extractSpotifyCollectionUrl(rawUrl);
+  if (!url) {
+    setInlineNote(els.spotifyImportStatus, 'Paste a valid Spotify playlist or album link', 'error');
+    showToast('Invalid Spotify playlist link', 'error');
+    return;
+  }
+  if (spotifyImporting) {
+    showToast('Already importing a Spotify playlist...', 'warning');
+    return;
+  }
+  spotifyImporting = true;
+  if (els.btnDoSpotifyImport) els.btnDoSpotifyImport.disabled = true;
+  els.spotifySpinner?.classList.remove('hidden');
+  if (els.spotifyImportBtnLabel) els.spotifyImportBtnLabel.textContent = 'Importing...';
+  setInlineNote(els.spotifyImportStatus, 'Fetching playlist & matching songs...');
+  const hint = document.getElementById('dropHint');
+  if (hint) hint.textContent = 'Importing Spotify playlist...';
+  showToast('Detected Spotify link — importing songs...', 'info');
+
+  try {
+    const res = await Desktop.apiPost('/api/spotify/import', { url });
+    const pl = res?.playlist;
+    if (!pl || !Array.isArray(pl.tracks) || pl.tracks.length === 0) {
+      throw new Error(res?.error || 'Playlist returned no tracks');
+    }
+
+    hydrateImportedPlaylistTracks(pl);
+    const trackIds = pl.tracks.map((t) => t.id).filter(Boolean);
+    const cleanPl = {
+      id: pl.id,
+      name: pl.name || 'Spotify Playlist',
+      sourceUrl: pl.sourceUrl || url,
+      coverUrl: pl.coverUrl || '',
+      system: false,
+      trackIds,
+      tracks: pl.tracks,
+    };
+
+    const existingIdx = state.playlists.findIndex((p) => p.id === cleanPl.id);
+    if (existingIdx >= 0) {
+      state.playlists[existingIdx] = cleanPl;
+    } else {
+      state.playlists.push(cleanPl);
+    }
+
+    state.activePlaylistId = cleanPl.id;
+    await OfflineStore.saveCustomPlaylists(state.playlists, state.libraryTracks);
+    scheduleAutoBackup();
+    switchTab('library');
+    renderLibrary();
+    closeSpotifyModal();
+    if (els.spotifyUrlInput) els.spotifyUrlInput.value = '';
+
+    const capNote = pl.truncated ? ' (first 100 public tracks)' : '';
+    const msg = `Saved "${cleanPl.name}" — ${pl.matchedCount}/${pl.totalCount} songs ready${capNote}`;
+    if (hint) hint.textContent = msg;
+    setInlineNote(els.spotifyImportStatus, msg, 'ok');
+    showToast(msg, 'success');
+  } catch (err) {
+    const msg = err?.message || 'Failed to import Spotify playlist';
+    if (hint) hint.textContent = `Spotify import error: ${msg}`;
+    setInlineNote(els.spotifyImportStatus, msg, 'error');
+    showToast(`Spotify import failed: ${msg}`, 'error');
+  } finally {
+    spotifyImporting = false;
+    if (els.btnDoSpotifyImport) els.btnDoSpotifyImport.disabled = false;
+    els.spotifySpinner?.classList.add('hidden');
+    if (els.spotifyImportBtnLabel) els.spotifyImportBtnLabel.textContent = 'Import & Save';
+  }
+}
+
+els.btnImportSpotify?.addEventListener('click', () => openSpotifyModal());
+els.btnCloseSpotifyModal?.addEventListener('click', closeSpotifyModal);
+els.spotifyImportModal?.addEventListener('click', (e) => {
+  if (e.target === els.spotifyImportModal) closeSpotifyModal();
+});
+els.btnDoSpotifyImport?.addEventListener('click', () => {
+  importSpotifyPlaylist(els.spotifyUrlInput?.value || '');
+});
+els.spotifyUrlInput?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    importSpotifyPlaylist(els.spotifyUrlInput.value);
+  }
+});
+
+// Auto-detect Spotify playlist/album links pasted anywhere in Lora (Ctrl+V)
+window.addEventListener('paste', (e) => {
+  const text = e.clipboardData?.getData('text/plain') || '';
+  const spotifyUrl = extractSpotifyCollectionUrl(text);
+  if (!spotifyUrl) return;
+  const target = e.target;
+  if (target === els.spotifyUrlInput) {
+    setTimeout(() => importSpotifyPlaylist(spotifyUrl), 40);
+    return;
+  }
+  if (target === els.ytmSearchInput || !isEditableTarget(target)) {
+    e.preventDefault();
+    if (target === els.ytmSearchInput) els.ytmSearchInput.value = '';
+    importSpotifyPlaylist(spotifyUrl);
+  }
+});
+
 // Desktop Settings Modal & Persistent State Backup
 function setStatusBadge(dotEl, textEl, ok, label) {
   if (dotEl) {
@@ -2777,13 +2947,38 @@ function closeSettingsModal() {
 }
 
 function buildBackupPayload() {
+  const trackById = new Map(state.libraryTracks.map((t) => [t.id, t]));
   const customPlaylists = state.playlists
-    .filter((p) => !p.system && !p.spotifyId && !p.id.startsWith('sp-'))
-    .map((p) => ({
-      id: p.id,
-      name: p.name,
-      trackIds: Array.isArray(p.trackIds) ? p.trackIds : [],
-    }));
+    .filter((p) => !p.system && !p.spotifyId?.startsWith?.('legacy:'))
+    .map((p) => {
+      const ids = Array.isArray(p.trackIds) ? p.trackIds : [];
+      const tracks = [];
+      const existingMap = new Map((Array.isArray(p.tracks) ? p.tracks : []).filter((t) => t?.id).map((t) => [t.id, t]));
+      ids.forEach((id) => {
+        const t = trackById.get(id) || existingMap.get(id);
+        if (!t || (!t.videoId && t.source !== 'ytm' && t.source !== 'spotify')) return;
+        tracks.push({
+          id: t.id,
+          source: t.source || 'ytm',
+          videoId: t.videoId || '',
+          uri: t.uri || '',
+          title: t.title || 'Unknown Track',
+          artist: t.artist || 'Unknown Artist',
+          album: t.album || '',
+          durationSec: t.durationSec || 0,
+          coverUrl: t.coverUrl || '',
+          fileExt: t.fileExt || 'm4a',
+        });
+      });
+      return {
+        id: p.id,
+        name: p.name,
+        sourceUrl: p.sourceUrl || '',
+        coverUrl: p.coverUrl || '',
+        trackIds: ids,
+        tracks,
+      };
+    });
 
   const favMap = new Map();
   [...state.libraryTracks, ...state.tracks].forEach((t) => {
@@ -2850,9 +3045,13 @@ function applyBackupPayload(data, { onlyIfEmpty = false } = {}) {
         const clean = {
           id: sp.id,
           name: sp.name,
+          sourceUrl: sp.sourceUrl || '',
+          coverUrl: sp.coverUrl || '',
           system: false,
           trackIds: Array.isArray(sp.trackIds) ? sp.trackIds : [],
+          tracks: Array.isArray(sp.tracks) ? sp.tracks : [],
         };
+        hydrateImportedPlaylistTracks(clean);
         if (idx >= 0) {
           state.playlists[idx] = { ...state.playlists[idx], ...clean };
         } else {
@@ -2860,7 +3059,7 @@ function applyBackupPayload(data, { onlyIfEmpty = false } = {}) {
         }
         restoredAny = true;
       });
-      OfflineStore.saveCustomPlaylists(state.playlists).catch(() => {});
+      OfflineStore.saveCustomPlaylists(state.playlists, state.libraryTracks).catch(() => {});
     }
   }
 
@@ -3081,6 +3280,7 @@ async function boot() {
   try {
     savedPlaylists = await OfflineStore.loadCustomPlaylists();
     savedPlaylists.forEach((sp) => {
+      hydrateImportedPlaylistTracks(sp);
       if (!state.playlists.some((p) => p.id === sp.id)) {
         state.playlists.push({ ...sp, system: false });
       }

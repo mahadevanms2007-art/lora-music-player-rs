@@ -304,7 +304,10 @@
       <aside class="playlist-sidebar">
         <div class="sidebar-header">
           <h2>Playlists</h2>
-          <button class="icon-pill mini-pill" id="btnNewPlaylist" title="Create new playlist">+ New</button>
+          <div class="sidebar-header-actions">
+            <button class="icon-pill mini-pill spotify-pill" id="btnImportSpotify" type="button" title="Paste or import a Spotify playlist link">Spotify</button>
+            <button class="icon-pill mini-pill" id="btnNewPlaylist" type="button" title="Create new playlist">+ New</button>
+          </div>
         </div>
         <ul class="playlist-nav" id="playlistNav"></ul>
       </aside>
@@ -621,6 +624,41 @@
               <span class="settings-note" id="backupStatus"></span>
             </div>
           </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- Spotify Playlist Import Modal -->
+    <div class="modal-backdrop hidden" id="spotifyImportModal">
+      <div class="modal-card spotify-import-card" role="dialog" aria-modal="true" aria-labelledby="spotifyImportTitle">
+        <div class="modal-header">
+          <div>
+            <h2 id="spotifyImportTitle">Import Spotify Playlist</h2>
+            <p class="settings-subtitle">Paste a public Spotify playlist or album link</p>
+          </div>
+          <button class="icon-btn" id="btnCloseSpotifyModal" type="button" title="Close">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18"/>
+              <line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+        <div class="spotify-import-body">
+          <input
+            type="url"
+            id="spotifyUrlInput"
+            class="ytm-search-input spotify-url-input"
+            placeholder="https://open.spotify.com/playlist/..."
+            autocomplete="off"
+          />
+          <div class="settings-inline-actions">
+            <button class="icon-pill accent-pill" id="btnDoSpotifyImport" type="button">
+              <span class="btn-spinner hidden" id="spotifySpinner" aria-hidden="true"></span>
+              <span id="spotifyImportBtnLabel">Import &amp; Save</span>
+            </button>
+            <span class="settings-note" id="spotifyImportStatus"></span>
+          </div>
+          <p class="settings-row-desc">Tip: Press <strong>Ctrl+V</strong> anywhere in Lora with a Spotify playlist link copied to import automatically. Matches songs to YouTube Music for instant playback &amp; offline downloads (no Spotify login required).</p>
         </div>
       </div>
     </div>
