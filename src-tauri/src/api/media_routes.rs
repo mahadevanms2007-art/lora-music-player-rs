@@ -55,7 +55,10 @@ pub async fn ytm_stream(
     }
 
     let downloads_dir = state.effective_downloads_dir().await;
-    let cookies_browser = state.settings.read().await.ytdlp_cookies_browser.clone();
+    let (cookies_browser, audio_quality) = {
+        let s = state.settings.read().await;
+        (s.ytdlp_cookies_browser.clone(), s.audio_quality.clone())
+    };
     let track_key = safe_id(&format!("ytm-{vid}"));
     if let Some(cached_path) = find_cached(&downloads_dir, &track_key) {
         return cached_file_json(&cached_path);
@@ -63,7 +66,7 @@ pub async fn ytm_stream(
 
     match state
         .stream_resolver
-        .resolve_url(&vid, false, cookies_browser.as_deref())
+        .resolve_url(&vid, false, cookies_browser.as_deref(), &audio_quality)
         .await
     {
         Ok(resolved) => {
@@ -96,7 +99,7 @@ pub async fn ytm_stream(
             };
             match state
                 .downloader
-                .download_track(&downloads_dir, &req, cookies_browser.as_deref())
+                .download_track(&downloads_dir, &req, cookies_browser.as_deref(), &audio_quality)
                 .await
             {
                 Ok(result) => (StatusCode::OK, Json(result)).into_response(),
@@ -136,10 +139,13 @@ pub async fn ytm_preload(
             .into_response();
     }
 
-    let cookies_browser = state.settings.read().await.ytdlp_cookies_browser.clone();
+    let (cookies_browser, audio_quality) = {
+        let s = state.settings.read().await;
+        (s.ytdlp_cookies_browser.clone(), s.audio_quality.clone())
+    };
     match state
         .stream_resolver
-        .preload(&vid, cookies_browser.as_deref())
+        .preload(&vid, cookies_browser.as_deref(), &audio_quality)
         .await
     {
         Ok(()) => (
@@ -293,10 +299,13 @@ pub async fn api_download(
     Json(req): Json<DownloadRequest>,
 ) -> Response {
     let downloads_dir = state.effective_downloads_dir().await;
-    let cookies_browser = state.settings.read().await.ytdlp_cookies_browser.clone();
+    let (cookies_browser, audio_quality) = {
+        let s = state.settings.read().await;
+        (s.ytdlp_cookies_browser.clone(), s.audio_quality.clone())
+    };
     match state
         .downloader
-        .download_track(&downloads_dir, &req, cookies_browser.as_deref())
+        .download_track(&downloads_dir, &req, cookies_browser.as_deref(), &audio_quality)
         .await
     {
         Ok(result) => (StatusCode::OK, Json(result)).into_response(),

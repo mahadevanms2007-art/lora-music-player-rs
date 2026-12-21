@@ -117,7 +117,7 @@ pub async fn save_settings(
         next.country = "ZZ".to_string();
     }
     if next.audio_quality.trim().is_empty() {
-        next.audio_quality = "best_m4a".to_string();
+        next.audio_quality = "best_audio".to_string();
     }
     next.ytdlp_cookies_browser =
         normalize_cookies_browser(next.ytdlp_cookies_browser.as_deref());
@@ -127,13 +127,14 @@ pub async fn save_settings(
     let save_res = tokio::task::spawn_blocking(move || to_save.save(&paths)).await;
     match save_res {
         Ok(Ok(())) => {
-            let cookies_changed = {
+            let cache_invalidated = {
                 let mut current = state.settings.write().await;
-                let changed = current.ytdlp_cookies_browser != next.ytdlp_cookies_browser;
+                let changed = current.ytdlp_cookies_browser != next.ytdlp_cookies_browser
+                    || current.audio_quality != next.audio_quality;
                 *current = next.clone();
                 changed
             };
-            if cookies_changed {
+            if cache_invalidated {
                 state.stream_resolver.clear_cache().await;
             }
             (

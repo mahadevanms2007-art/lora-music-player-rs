@@ -68,7 +68,7 @@ impl Default for Settings {
         Self {
             download_dir: None,
             preferred_port: DEFAULT_PORT,
-            audio_quality: "best_m4a".to_string(),
+            audio_quality: "best_audio".to_string(),
             close_to_tray: true,
             country: "ZZ".to_string(),
             auto_translate: true,
@@ -92,7 +92,7 @@ impl Settings {
                     settings.country = "ZZ".to_string();
                 }
                 if settings.audio_quality.trim().is_empty() {
-                    settings.audio_quality = "best_m4a".to_string();
+                    settings.audio_quality = "best_audio".to_string();
                 }
                 settings.ytdlp_cookies_browser = normalize_cookies_browser(settings.ytdlp_cookies_browser.as_deref());
                 settings

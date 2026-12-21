@@ -1,30 +1,89 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::process::Command;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, warn};
+use url::Url;
 
 use super::tools;
+use crate::config::write_json_atomic;
 
-pub const STREAM_CACHE_TTL: Duration = Duration::from_secs(7200);
+pub const STREAM_CACHE_TTL_SECS: u64 = 4 * 3600;
+const EXPIRE_SAFETY_MARGIN_SECS: u64 = 300;
 const YTDLP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 const INNERTUBE_TIMEOUT: Duration = Duration::from_secs(12);
-const CACHE_PRUNE_THRESHOLD: usize = 256;
+const CACHE_PRUNE_THRESHOLD: usize = 512;
 const MIN_CACHED_BYTES: u64 = 4096;
 const AUDIO_EXTENSIONS: [&str; 7] = ["mp3", "m4a", "webm", "ogg", "opus", "wav", "flac"];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedStream {
     pub url: String,
     pub mime_type: String,
     pub headers: HashMap<String, String>,
     pub ext: String,
+    #[serde(default)]
     pub from_fallback: bool,
+    #[serde(default)]
     pub fallback_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedStreamEntry {
+    expires_at_unix: u64,
+    quality: String,
+    stream: ResolvedStream,
+}
+
+pub fn ytdlp_format_args(audio_quality: &str) -> (&'static str, &'static str) {
+    match audio_quality.trim().to_ascii_lowercase().as_str() {
+        "best_m4a" => (
+            "bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio/best",
+            "ext:m4a,abr,asr",
+        ),
+        "opus_high" => (
+            "bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
+            "acodec:opus,abr,asr",
+        ),
+        _ => (
+            "bestaudio[abr>=200]/bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
+            "abr,acodec:opus,asr",
+        ),
+    }
+}
+
+pub fn normalize_audio_quality(audio_quality: &str) -> &'static str {
+    match audio_quality.trim().to_ascii_lowercase().as_str() {
+        "best_m4a" => "best_m4a",
+        "opus_high" => "opus_high",
+        _ => "best_audio",
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn stream_expiry_unix(stream_url: &str, now_unix: u64) -> u64 {
+    if let Ok(parsed) = Url::parse(stream_url) {
+        if let Some((_, raw_exp)) = parsed.query_pairs().find(|(k, _)| k == "expire") {
+            if let Ok(exp) = raw_exp.parse::<u64>() {
+                if exp > now_unix + EXPIRE_SAFETY_MARGIN_SECS {
+                    return exp - EXPIRE_SAFETY_MARGIN_SECS;
+                }
+            }
+        }
+    }
+    now_unix + STREAM_CACHE_TTL_SECS
 }
 
 pub fn is_bot_or_rate_limit_error(msg: &str) -> bool {
@@ -39,7 +98,10 @@ pub fn is_bot_or_rate_limit_error(msg: &str) -> bool {
 pub struct StreamResolver {
     http: reqwest::Client,
     bin_dir: PathBuf,
-    cache: RwLock<HashMap<String, (Instant, ResolvedStream)>>,
+    ytdlp_cache_dir: PathBuf,
+    cache_path: PathBuf,
+    cache: RwLock<HashMap<String, CachedStreamEntry>>,
+    in_flight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 pub fn sanitize_video_id(raw: &str) -> String {
@@ -95,12 +157,58 @@ pub fn mime_for_ext(ext: &str) -> &'static str {
     }
 }
 
+fn load_persisted_cache(path: &Path) -> HashMap<String, CachedStreamEntry> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(mut map) = serde_json::from_str::<HashMap<String, CachedStreamEntry>>(&raw) else {
+        return HashMap::new();
+    };
+    let now = unix_now_secs();
+    map.retain(|_, entry| entry.expires_at_unix > now && !entry.stream.url.is_empty());
+    map
+}
+
 impl StreamResolver {
-    pub fn new(http: reqwest::Client, bin_dir: PathBuf) -> Self {
+    pub fn new(http: reqwest::Client, bin_dir: PathBuf, data_dir: PathBuf) -> Self {
+        let ytdlp_cache_dir = data_dir.join("ytdlp-cache");
+        let _ = std::fs::create_dir_all(&ytdlp_cache_dir);
+        let cache_path = data_dir.join("stream_cache.json");
+        let initial_cache = load_persisted_cache(&cache_path);
         Self {
             http,
             bin_dir,
-            cache: RwLock::new(HashMap::new()),
+            ytdlp_cache_dir,
+            cache_path,
+            cache: RwLock::new(initial_cache),
+            in_flight: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn acquire_flight_lock(&self, vid: &str) -> Arc<Mutex<()>> {
+        let mut map = self.in_flight.lock().await;
+        map.entry(vid.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    async fn release_flight_lock(&self, vid: &str, lock: Arc<Mutex<()>>) {
+        let mut map = self.in_flight.lock().await;
+        if let Some(existing) = map.get(vid) {
+            if Arc::ptr_eq(existing, &lock) && Arc::strong_count(existing) == 2 {
+                map.remove(vid);
+            }
+        }
+    }
+
+    async fn lookup_cached(&self, vid: &str, quality: &str) -> Option<ResolvedStream> {
+        let now = unix_now_secs();
+        let guard = self.cache.read().await;
+        let entry = guard.get(vid)?;
+        if entry.expires_at_unix > now && entry.quality == quality {
+            Some(entry.stream.clone())
+        } else {
+            None
         }
     }
 
@@ -109,114 +217,199 @@ impl StreamResolver {
         video_id: &str,
         force_refresh: bool,
         cookies_browser: Option<&str>,
+        audio_quality: &str,
     ) -> anyhow::Result<ResolvedStream> {
         let vid = sanitize_video_id(video_id);
         if vid.is_empty() {
             anyhow::bail!("Invalid videoId");
         }
+        let quality = normalize_audio_quality(audio_quality);
 
         if !force_refresh {
-            let guard = self.cache.read().await;
-            if let Some((expires_at, stream)) = guard.get(&vid) {
-                if Instant::now() < *expires_at {
-                    return Ok(stream.clone());
-                }
+            if let Some(cached) = self.lookup_cached(&vid, quality).await {
+                return Ok(cached);
             }
         }
 
-        let mut errors = Vec::new();
-        let mut ytdlp_error: Option<String> = None;
+        // Single-flight per videoId prevents duplicate yt-dlp launches from preload + play + proxy.
+        let lock = self.acquire_flight_lock(&vid).await;
+        let outcome = async {
+            let _guard = lock.lock().await;
+            if !force_refresh {
+                if let Some(cached) = self.lookup_cached(&vid, quality).await {
+                    return Ok(cached);
+                }
+            }
 
-        // Strategy A: managed or system yt-dlp binary.
-        if let Some(ytdlp_path) = tools::find_ytdlp(&self.bin_dir) {
-            match resolve_via_ytdlp(&ytdlp_path, &vid, cookies_browser).await {
-                Ok(stream) => {
-                    self.store_cached(&vid, stream.clone()).await;
+            let mut errors = Vec::new();
+            let mut ytdlp_error: Option<String> = None;
+
+            // Strategy A: managed or system yt-dlp binary (supports JS sig solving & highest quality).
+            if let Some(ytdlp_path) = tools::find_ytdlp(&self.bin_dir) {
+                match resolve_via_ytdlp(
+                    &ytdlp_path,
+                    &self.ytdlp_cache_dir,
+                    &vid,
+                    cookies_browser,
+                    quality,
+                )
+                .await
+                {
+                    Ok(stream) => {
+                        self.store_cached(&vid, quality, stream.clone()).await;
+                        return Ok(stream);
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        warn!(video_id = %vid, error = %msg, "yt-dlp resolution failed, trying InnerTube fallback");
+                        errors.push(format!("yt-dlp: {msg}"));
+                        ytdlp_error = Some(msg);
+                    }
+                }
+            } else {
+                errors.push("yt-dlp not found".to_string());
+            }
+
+            // Strategy B: pure-Rust InnerTube player fallback for unsigned adaptive streams.
+            match resolve_via_innertube(&self.http, &vid, quality).await {
+                Ok(mut stream) => {
+                    stream.from_fallback = true;
+                    stream.fallback_error = ytdlp_error;
+                    debug!(video_id = %vid, ext = %stream.ext, "Resolved stream via InnerTube fallback");
+                    self.store_cached(&vid, quality, stream.clone()).await;
                     return Ok(stream);
                 }
                 Err(err) => {
-                    let msg = err.to_string();
-                    warn!(video_id = %vid, error = %msg, "yt-dlp resolution failed, trying InnerTube fallback");
-                    errors.push(format!("yt-dlp: {msg}"));
-                    ytdlp_error = Some(msg);
+                    warn!(video_id = %vid, error = %err, "InnerTube fallback resolution failed");
+                    errors.push(format!("innertube: {err}"));
                 }
             }
-        } else {
-            errors.push("yt-dlp not found".to_string());
-        }
 
-        // Strategy B: pure-Rust InnerTube player fallback for unsigned adaptive streams.
-        match resolve_via_innertube(&self.http, &vid).await {
-            Ok(mut stream) => {
-                stream.from_fallback = true;
-                stream.fallback_error = ytdlp_error;
-                debug!(video_id = %vid, ext = %stream.ext, "Resolved stream via InnerTube fallback");
-                self.store_cached(&vid, stream.clone()).await;
-                return Ok(stream);
+            if ytdlp_error
+                .as_deref()
+                .is_some_and(is_bot_or_rate_limit_error)
+            {
+                anyhow::bail!(
+                    "YouTube rate-limited or requested a bot check for {vid}. Wait a bit or enable YouTube Cookies in Settings."
+                );
             }
-            Err(err) => {
-                warn!(video_id = %vid, error = %err, "InnerTube fallback resolution failed");
-                errors.push(format!("innertube: {err}"));
-            }
-        }
 
-        if ytdlp_error
-            .as_deref()
-            .is_some_and(is_bot_or_rate_limit_error)
-        {
             anyhow::bail!(
-                "YouTube rate-limited or requested a bot check for {vid}. Wait a bit or enable YouTube Cookies in Settings."
-            );
+                "Could not resolve audio stream for {vid}. Install yt-dlp in Settings -> Tools. ({})",
+                errors.join("; ")
+            )
         }
+        .await;
 
-        anyhow::bail!(
-            "Could not resolve audio stream for {vid}. Install yt-dlp in Settings -> Tools. ({})",
-            errors.join("; ")
-        )
+        self.release_flight_lock(&vid, lock).await;
+        outcome
     }
 
     pub async fn invalidate(&self, video_id: &str) {
         let vid = sanitize_video_id(video_id);
         if !vid.is_empty() {
-            self.cache.write().await.remove(&vid);
+            let snapshot = {
+                let mut guard = self.cache.write().await;
+                if guard.remove(&vid).is_some() {
+                    Some(guard.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(map) = snapshot {
+                self.persist_snapshot(map);
+            }
         }
     }
 
     pub async fn clear_cache(&self) {
-        self.cache.write().await.clear();
+        let snapshot = {
+            let mut guard = self.cache.write().await;
+            guard.clear();
+            guard.clone()
+        };
+        self.persist_snapshot(snapshot);
     }
 
-    pub async fn preload(&self, video_id: &str, cookies_browser: Option<&str>) -> anyhow::Result<()> {
-        self.resolve_url(video_id, false, cookies_browser)
+    pub async fn preload(
+        &self,
+        video_id: &str,
+        cookies_browser: Option<&str>,
+        audio_quality: &str,
+    ) -> anyhow::Result<()> {
+        self.resolve_url(video_id, false, cookies_browser, audio_quality)
             .await
             .map(|_| ())
     }
 
-    async fn store_cached(&self, vid: &str, stream: ResolvedStream) {
-        let mut guard = self.cache.write().await;
-        let now = Instant::now();
-        if guard.len() >= CACHE_PRUNE_THRESHOLD {
-            guard.retain(|_, (exp, _)| *exp > now);
+    async fn store_cached(&self, vid: &str, quality: &str, stream: ResolvedStream) {
+        let now = unix_now_secs();
+        let expires_at_unix = stream_expiry_unix(&stream.url, now);
+        // Only persist non-fallback URLs (or short-TTL cache fallback in memory only) so restarts retry yt-dlp.
+        let persist_snapshot = {
+            let mut guard = self.cache.write().await;
+            if guard.len() >= CACHE_PRUNE_THRESHOLD {
+                guard.retain(|_, entry| entry.expires_at_unix > now);
+            }
+            guard.insert(
+                vid.to_string(),
+                CachedStreamEntry {
+                    expires_at_unix: if stream.from_fallback {
+                        now + 600
+                    } else {
+                        expires_at_unix
+                    },
+                    quality: quality.to_string(),
+                    stream: stream.clone(),
+                },
+            );
+            if stream.from_fallback {
+                None
+            } else {
+                Some(
+                    guard
+                        .iter()
+                        .filter(|(_, e)| !e.stream.from_fallback && e.expires_at_unix > now)
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<HashMap<_, _>>(),
+                )
+            }
+        };
+        if let Some(map) = persist_snapshot {
+            self.persist_snapshot(map);
         }
-        guard.insert(vid.to_string(), (now + STREAM_CACHE_TTL, stream));
+    }
+
+    fn persist_snapshot(&self, map: HashMap<String, CachedStreamEntry>) {
+        let path = self.cache_path.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = write_json_atomic(&path, &map) {
+                debug!(path = %path.display(), error = %err, "Failed to persist stream cache");
+            }
+        });
     }
 }
 
 async fn resolve_via_ytdlp(
     ytdlp_path: &Path,
+    cache_dir: &Path,
     vid: &str,
     cookies_browser: Option<&str>,
+    audio_quality: &str,
 ) -> anyhow::Result<ResolvedStream> {
     let url = format!("https://music.youtube.com/watch?v={vid}");
+    let (format_sel, format_sort) = ytdlp_format_args(audio_quality);
     let mut cmd = Command::new(ytdlp_path);
     cmd.args([
         "-J",
+        "--skip-download",
         "--no-playlist",
         "--no-warnings",
-        "--no-cache-dir",
-        "-f",
-        "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-    ]);
+        "--no-write-subs",
+        "--cache-dir",
+    ])
+    .arg(cache_dir)
+    .args(["-f", format_sel, "-S", format_sort]);
     tools::apply_ytdlp_runtime_args(&mut cmd, cookies_browser);
     cmd.arg(&url)
         .stdin(Stdio::null())
@@ -241,10 +434,21 @@ async fn resolve_via_ytdlp(
     }
 
     let info: Value = serde_json::from_slice(&output.stdout)?;
-    parse_ytdlp_info(&info)
+    parse_ytdlp_info(&info, audio_quality)
 }
 
-fn parse_ytdlp_info(info: &Value) -> anyhow::Result<ResolvedStream> {
+fn format_rank(ext: &str, acodec: &str, bitrate: u64, audio_quality: &str) -> (u8, u8, u64) {
+    let is_high = u8::from(bitrate >= 200_000 || bitrate >= 200);
+    let is_opus = acodec.contains("opus") || ext == "webm" || ext == "opus";
+    let is_m4a = ext == "m4a" || ext == "mp4" || acodec.contains("mp4a");
+    let pref = match audio_quality {
+        "best_m4a" => u8::from(is_m4a),
+        _ => u8::from(is_opus),
+    };
+    (is_high, pref, bitrate)
+}
+
+fn parse_ytdlp_info(info: &Value, audio_quality: &str) -> anyhow::Result<ResolvedStream> {
     let mut direct_url = info
         .get("url")
         .and_then(Value::as_str)
@@ -271,14 +475,19 @@ fn parse_ytdlp_info(info: &Value) -> anyhow::Result<ResolvedStream> {
                         .unwrap_or(false);
                     has_audio && has_url
                 })
-                .max_by(|a, b| {
-                    let a_m4a = u8::from(a.get("ext").and_then(Value::as_str) == Some("m4a"));
-                    let b_m4a = u8::from(b.get("ext").and_then(Value::as_str) == Some("m4a"));
-                    let a_abr = a.get("abr").and_then(Value::as_f64).unwrap_or(0.0);
-                    let b_abr = b.get("abr").and_then(Value::as_f64).unwrap_or(0.0);
-                    a_m4a
-                        .cmp(&b_m4a)
-                        .then_with(|| a_abr.total_cmp(&b_abr))
+                .max_by_key(|f| {
+                    let f_ext = f
+                        .get("ext")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let f_acodec = f
+                        .get("acodec")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let f_abr = f.get("abr").and_then(Value::as_f64).unwrap_or(0.0).round() as u64;
+                    format_rank(&f_ext, &f_acodec, f_abr, audio_quality)
                 });
 
             if let Some(fmt) = best {
@@ -376,7 +585,11 @@ const INNERTUBE_CLIENTS: [InnerTubeClient; 2] = [
     },
 ];
 
-async fn resolve_via_innertube(http: &reqwest::Client, vid: &str) -> anyhow::Result<ResolvedStream> {
+async fn resolve_via_innertube(
+    http: &reqwest::Client,
+    vid: &str,
+    audio_quality: &str,
+) -> anyhow::Result<ResolvedStream> {
     let mut last_err = None;
 
     for client in &INNERTUBE_CLIENTS {
@@ -417,7 +630,7 @@ async fn resolve_via_innertube(http: &reqwest::Client, vid: &str) -> anyhow::Res
             }
         };
 
-        if let Some(stream) = extract_innertube_audio(&body, client.user_agent) {
+        if let Some(stream) = extract_innertube_audio(&body, client.user_agent, audio_quality) {
             return Ok(stream);
         }
 
@@ -437,7 +650,11 @@ async fn resolve_via_innertube(http: &reqwest::Client, vid: &str) -> anyhow::Res
     )
 }
 
-fn extract_innertube_audio(body: &Value, user_agent: &str) -> Option<ResolvedStream> {
+fn extract_innertube_audio(
+    body: &Value,
+    user_agent: &str,
+    audio_quality: &str,
+) -> Option<ResolvedStream> {
     let adaptive = body
         .pointer("/streamingData/adaptiveFormats")
         .and_then(Value::as_array);
@@ -463,13 +680,19 @@ fn extract_innertube_audio(body: &Value, user_agent: &str) -> Option<ResolvedStr
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let is_mp4 = u8::from(mime.starts_with("audio/mp4"));
+                let ext = if mime.starts_with("audio/webm") {
+                    "webm"
+                } else if mime.starts_with("audio/mp4") {
+                    "m4a"
+                } else {
+                    ""
+                };
                 let bitrate = f
                     .get("averageBitrate")
                     .or_else(|| f.get("bitrate"))
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                (is_mp4, bitrate)
+                format_rank(ext, &mime, bitrate, audio_quality)
             })?;
 
         let raw_mime = best.get("mimeType").and_then(Value::as_str)?;

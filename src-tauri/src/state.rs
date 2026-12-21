@@ -56,8 +56,15 @@ pub fn build_app_state(paths: AppPaths) -> Result<Arc<AppState>> {
         .context("Failed to initialize HTTP client")?;
 
     let ytm = Arc::new(YtmClient::new(http.clone()));
-    let stream_resolver = Arc::new(StreamResolver::new(http.clone(), paths.bin_dir.clone()));
-    let downloader = Arc::new(DownloadManager::new(paths.bin_dir.clone()));
+    let stream_resolver = Arc::new(StreamResolver::new(
+        http.clone(),
+        paths.bin_dir.clone(),
+        paths.data_dir.clone(),
+    ));
+    let downloader = Arc::new(DownloadManager::new(
+        paths.bin_dir.clone(),
+        paths.data_dir.clone(),
+    ));
     let lyrics = Arc::new(LyricsEngine::new(http.clone(), paths.lyrics_dir.clone()));
 
     Ok(Arc::new(AppState {

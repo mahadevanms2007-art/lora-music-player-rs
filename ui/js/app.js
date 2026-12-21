@@ -261,6 +261,7 @@ const state = {
 
 const audio = new Audio();
 audio.crossOrigin = 'anonymous';
+audio.preload = 'auto';
 audio.preload = 'metadata';
 audio.volume = state.lastVolume;
 
@@ -1325,6 +1326,25 @@ function renderLibrary() {
     actions.appendChild(likeBtn);
 
     li.append(idxEl, img, info, actions);
+    if (track.source === 'ytm' && track.videoId && !track.audioUrl) {
+      let hoverTimer = null;
+      li.addEventListener('pointerenter', () => {
+        if (hoverTimer || state._lastPreloadedVid === track.videoId) return;
+        hoverTimer = setTimeout(() => {
+          hoverTimer = null;
+          if (navigator.onLine !== false && state._lastPreloadedVid !== track.videoId) {
+            state._lastPreloadedVid = track.videoId;
+            SimpMusic.preloadYtmStream(track.videoId);
+          }
+        }, 200);
+      });
+      li.addEventListener('pointerleave', () => {
+        if (hoverTimer) {
+          clearTimeout(hoverTimer);
+          hoverTimer = null;
+        }
+      });
+    }
     li.addEventListener('click', () => {
       playPlaylistList(visibleTracks, idx, false);
     });
@@ -1445,27 +1465,17 @@ async function loadTrack(index, autoPlay = false) {
     track.audioUrl = track.buildAudio();
   }
   if (track.audioUrl) {
-    audio.src = track.audioUrl;
+    if (audio.getAttribute('src') !== track.audioUrl) {
+      audio.src = track.audioUrl;
+    }
     audio.playbackRate = parseFloat(els.speedSelect?.value || '1') || 1;
-    audio.load();
   } else {
     audio.removeAttribute('src');
   }
   renderLibrary();
 
-  // Background prefetch next YTM track in queue so skipping plays near-instantly
-  const nextTrackItem = state.tracks[(index + 1) % state.tracks.length];
-  if (
-    nextTrackItem &&
-    nextTrackItem.id !== track.id &&
-    nextTrackItem.source === 'ytm' &&
-    !nextTrackItem.audioUrl &&
-    nextTrackItem.videoId &&
-    state._lastPreloadedVid !== nextTrackItem.videoId
-  ) {
-    state._lastPreloadedVid = nextTrackItem.videoId;
-    SimpMusic.preloadYtmStream(nextTrackItem.videoId);
-  }
+  // Background prefetch next 2 upcoming YTM tracks sequentially so skipping/auto-advance plays instantly
+  preloadUpcomingTracks(index, track.id);
 
   if (track.videoId && navigator.onLine !== false) {
     SimpMusic.fetchSponsorBlockSegments(track.videoId).then((segs) => {
@@ -1562,6 +1572,29 @@ async function togglePlay(forcePlay = null) {
   scheduleTick(true);
 }
 
+async function preloadUpcomingTracks(fromIndex, currentTrackId) {
+  if (navigator.onLine === false || state.tracks.length <= 1) return;
+  const targets = [];
+  for (let offset = 1; offset <= 2 && offset < state.tracks.length; offset += 1) {
+    const candidate = state.tracks[(fromIndex + offset) % state.tracks.length];
+    if (
+      candidate &&
+      candidate.id !== currentTrackId &&
+      candidate.source === 'ytm' &&
+      !candidate.audioUrl &&
+      candidate.videoId &&
+      !targets.includes(candidate.videoId)
+    ) {
+      targets.push(candidate.videoId);
+    }
+  }
+  for (const vid of targets) {
+    if (state._lastPreloadedVid === vid) continue;
+    state._lastPreloadedVid = vid;
+    await SimpMusic.preloadYtmStream(vid);
+  }
+}
+
 function nextTrack(step = 1) {
   const count = state.tracks.length;
   if (count === 0) return;
@@ -1570,17 +1603,15 @@ function nextTrack(step = 1) {
   const hasPlayable = state.tracks.some(isTrackPlayable);
   let nextIdx = state.currentIndex;
 
-  if (mode === 'shuffle' && count > 1) {
-    for (let tries = 0; tries < count * 2; tries += 1) {
-      const candidate = Math.floor(Math.random() * count);
-      if (candidate !== state.currentIndex && (!hasPlayable || isTrackPlayable(state.tracks[candidate]))) {
-        nextIdx = candidate;
-        break;
-      }
+  // In shuffle mode, state.tracks is already Fisher-Yates shuffled: walk sequentially so
+  // upcoming preloads hit 100% of the time with zero repeats until wrapping around.
+  if (mode === 'shuffle' && step > 0 && state.currentIndex + step >= count && count > 1) {
+    const currentId = getCurrentTrack()?.id;
+    state.tracks = shuffleArray(state.tracks);
+    if (state.tracks.length > 1 && state.tracks[0]?.id === currentId) {
+      [state.tracks[0], state.tracks[1]] = [state.tracks[1], state.tracks[0]];
     }
-    if (nextIdx === state.currentIndex) {
-      nextIdx = (state.currentIndex + step + count) % count;
-    }
+    nextIdx = 0;
   } else {
     for (let offset = 1; offset <= count; offset += 1) {
       const candidate = (state.currentIndex + step * offset + count * offset) % count;
@@ -2986,8 +3017,8 @@ async function loadSettingsIntoModal() {
       els.chkAutoTranslate.checked = Boolean(settings?.auto_translate ?? settings?.autoTranslate ?? true);
     }
     if (els.selectAudioQuality) {
-      const q = settings?.audio_quality ?? settings?.audioQuality ?? 'best_m4a';
-      els.selectAudioQuality.value = ['best_m4a', 'best_audio', 'opus_high'].includes(q) ? q : 'best_m4a';
+      const q = settings?.audio_quality ?? settings?.audioQuality ?? 'best_audio';
+      els.selectAudioQuality.value = ['best_audio', 'opus_high', 'best_m4a'].includes(q) ? q : 'best_audio';
     }
     if (els.selectYtdlpCookies) {
       const cb = String(settings?.ytdlp_cookies_browser ?? settings?.ytdlpCookiesBrowser ?? '').trim().toLowerCase();
@@ -3293,7 +3324,7 @@ els.btnSaveSettings?.addEventListener('click', async () => {
   const current = state.desktopSettings || {};
   const closeToTray = Boolean(els.chkCloseToTray?.checked);
   const autoTranslate = Boolean(els.chkAutoTranslate?.checked);
-  const audioQuality = els.selectAudioQuality?.value || 'best_m4a';
+  const audioQuality = els.selectAudioQuality?.value || 'best_audio';
   const ytdlpCookiesBrowser = els.selectYtdlpCookies?.value || null;
   const downloadDir = state.pendingDownloadDir ?? (current.downloadDir ?? current.download_dir ?? null);
 
@@ -3383,6 +3414,21 @@ async function boot() {
 
   preloadYtmCharts();
   scheduleTick(true);
+
+  // Warm the first playable saved-playlist track silently so hitting Play feels instant.
+  if (navigator.onLine !== false) {
+    setTimeout(() => {
+      const custom = state.playlists.find((p) => !p.system && Array.isArray(p.trackIds) && p.trackIds.length > 0);
+      if (!custom) return;
+      const firstPlayable = custom.trackIds
+        .map((id) => state.libraryTracks.find((t) => t.id === id))
+        .find((t) => t && t.source === 'ytm' && t.videoId && !t.audioUrl);
+      if (firstPlayable && state._lastPreloadedVid !== firstPlayable.videoId) {
+        state._lastPreloadedVid = firstPlayable.videoId;
+        SimpMusic.preloadYtmStream(firstPlayable.videoId);
+      }
+    }, 500);
+  }
 }
 
 boot();

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use super::resolver::{find_cached, safe_id, sanitize_video_id};
+use super::resolver::{find_cached, safe_id, sanitize_video_id, ytdlp_format_args};
 use super::tools;
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
@@ -37,6 +37,7 @@ pub struct DownloadResult {
 
 pub struct DownloadManager {
     bin_dir: PathBuf,
+    ytdlp_cache_dir: PathBuf,
     in_flight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
@@ -77,9 +78,12 @@ fn track_key_for(req: &DownloadRequest) -> String {
 }
 
 impl DownloadManager {
-    pub fn new(bin_dir: PathBuf) -> Self {
+    pub fn new(bin_dir: PathBuf, data_dir: PathBuf) -> Self {
+        let ytdlp_cache_dir = data_dir.join("ytdlp-cache");
+        let _ = std::fs::create_dir_all(&ytdlp_cache_dir);
         Self {
             bin_dir,
+            ytdlp_cache_dir,
             in_flight: Mutex::new(HashMap::new()),
         }
     }
@@ -106,6 +110,7 @@ impl DownloadManager {
         downloads_dir: &Path,
         req: &DownloadRequest,
         cookies_browser: Option<&str>,
+        audio_quality: &str,
     ) -> anyhow::Result<DownloadResult> {
         tokio::fs::create_dir_all(downloads_dir).await?;
 
@@ -145,12 +150,14 @@ impl DownloadManager {
                 let url = format!("https://music.youtube.com/watch?v={vid}");
                 let res = run_ytdlp_download(
                     &ytdlp_path,
+                    &self.ytdlp_cache_dir,
                     ffmpeg_path.as_deref(),
                     downloads_dir,
                     &out_template,
                     &url,
                     false,
                     cookies_browser,
+                    audio_quality,
                 )
                 .await;
                 if let Some(path) = find_cached(downloads_dir, &track_key) {
@@ -172,12 +179,14 @@ impl DownloadManager {
                 };
                 let res = run_ytdlp_download(
                     &ytdlp_path,
+                    &self.ytdlp_cache_dir,
                     ffmpeg_path.as_deref(),
                     downloads_dir,
                     &out_template,
                     &query,
                     true,
                     cookies_browser,
+                    audio_quality,
                 )
                 .await;
                 if let Some(path) = find_cached(downloads_dir, &track_key) {
@@ -200,18 +209,23 @@ impl DownloadManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ytdlp_download(
     ytdlp_path: &Path,
+    cache_dir: &Path,
     ffmpeg_path: Option<&Path>,
     downloads_dir: &Path,
     out_template: &str,
     target: &str,
     is_search: bool,
     cookies_browser: Option<&str>,
+    audio_quality: &str,
 ) -> anyhow::Result<()> {
+    let (format_sel, format_sort) = ytdlp_format_args(audio_quality);
     let mut cmd = Command::new(ytdlp_path);
     cmd.current_dir(downloads_dir)
-        .args(["--no-playlist", "--no-warnings"]);
+        .args(["--no-playlist", "--no-warnings", "--cache-dir"])
+        .arg(cache_dir);
     tools::apply_ytdlp_runtime_args(&mut cmd, cookies_browser);
 
     if is_search {
@@ -223,7 +237,7 @@ async fn run_ytdlp_download(
         ]);
     }
 
-    cmd.args(["-f", "ba[ext=m4a]/ba", "-S", "ext:m4a"]);
+    cmd.args(["-f", format_sel, "-S", format_sort]);
 
     if let Some(ffmpeg) = ffmpeg_path {
         cmd.arg("--ffmpeg-location").arg(ffmpeg);
@@ -462,5 +476,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quality_expiry_and_content_range_helpers_work() {
+        use crate::audio::proxy::parse_content_range_total;
+        use crate::audio::resolver::{stream_expiry_unix, ytdlp_format_args};
+
+        let (best_f, best_s) = ytdlp_format_args("best_audio");
+        assert!(best_f.contains("abr>=200") && best_f.contains("acodec=opus"));
+        assert!(best_s.contains("abr"));
+
+        let (m4a_f, _) = ytdlp_format_args("best_m4a");
+        assert!(m4a_f.starts_with("bestaudio[ext=m4a]"));
+
+        let (opus_f, _) = ytdlp_format_args("opus_high");
+        assert!(opus_f.starts_with("bestaudio[acodec=opus]"));
+
+        let now = 1_700_000_000;
+        let exp = now + 21_600;
+        let url = format!("https://rr1---sn-abc.googlevideo.com/videoplayback?expire={exp}&itag=251");
+        assert_eq!(stream_expiry_unix(&url, now), exp - 300);
+        assert_eq!(
+            stream_expiry_unix("https://example.com/no-expire", now),
+            now + crate::audio::resolver::STREAM_CACHE_TTL_SECS
+        );
+
+        assert_eq!(parse_content_range_total("bytes 0-524287/2901291"), Some(2_901_291));
+        assert_eq!(parse_content_range_total("bytes */2901291"), Some(2_901_291));
+        assert_eq!(parse_content_range_total("bytes 0-100/*"), None);
     }
 }
