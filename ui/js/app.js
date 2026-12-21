@@ -183,6 +183,7 @@ const els = {
   chkCloseToTray: document.getElementById('chkCloseToTray'),
   chkAutoTranslate: document.getElementById('chkAutoTranslate'),
   selectAudioQuality: document.getElementById('selectAudioQuality'),
+  selectYtdlpCookies: document.getElementById('selectYtdlpCookies'),
   btnSaveSettings: document.getElementById('btnSaveSettings'),
   settingsSaveStatus: document.getElementById('settingsSaveStatus'),
   btnSaveBackup: document.getElementById('btnSaveBackup'),
@@ -233,6 +234,8 @@ const state = {
   activeTab: 'now-playing',
   currentIndex: 0,
   isPlaying: false,
+  autoAdvanceOnError: false,
+  consecutivePlayErrors: 0,
   modeIndex: 0,
   discAngle: 0,
   spinSpeed: 1.0,
@@ -1368,10 +1371,32 @@ function renderQueue() {
   });
 }
 
+function isTrackPlayable(track) {
+  return Boolean(track && (track.audioUrl || track.videoId || typeof track.buildAudio === 'function'));
+}
+
+function scheduleErrorSkip(expectedGen) {
+  if (!state.autoAdvanceOnError || state.tracks.length <= 1 || state.consecutivePlayErrors >= 3) {
+    return false;
+  }
+  state.consecutivePlayErrors += 1;
+  setTimeout(() => {
+    if (genMatches(expectedGen) && state.autoAdvanceOnError) {
+      nextTrack(1);
+    }
+  }, 250);
+  return true;
+}
+
+function genMatches(expectedGen) {
+  return expectedGen === state.loadGen;
+}
+
 async function loadTrack(index, autoPlay = false) {
   if (index < 0 || index >= state.tracks.length) return;
   if (autoPlay) ensureAudioGraph();
   const gen = ++state.loadGen;
+  state.autoAdvanceOnError = Boolean(autoPlay);
   state.currentIndex = index;
   const track = state.tracks[index];
   state.sponsorSegments = [];
@@ -1405,7 +1430,13 @@ async function loadTrack(index, autoPlay = false) {
       if (hint) hint.textContent = `Playing "${track.title}"`;
     } catch (err) {
       if (gen !== state.loadGen) return;
-      if (hint) hint.textContent = `YT Music stream error: ${err.message}`;
+      const errMsg = `YT Music stream error: ${err.message}`;
+      if (hint) hint.textContent = errMsg;
+      if (autoPlay && scheduleErrorSkip(gen)) {
+        showToast(`${errMsg} — skipping to next track`, 'error');
+        return;
+      }
+      showToast(errMsg, 'error');
     }
   }
   if (gen !== state.loadGen) return;
@@ -1502,6 +1533,9 @@ async function togglePlay(forcePlay = null) {
       syncNowPlayingMeta();
       const hint = document.getElementById('dropHint');
       if (hint) hint.textContent = 'No audio stream available offline — connect to stream or download first.';
+      if (state.autoAdvanceOnError && state.tracks.length > 1) {
+        scheduleErrorSkip(state.loadGen);
+      }
       return;
     }
     ensureAudioGraph();
@@ -1519,6 +1553,7 @@ async function togglePlay(forcePlay = null) {
   } else {
     audio.pause();
     state.isPlaying = false;
+    state.autoAdvanceOnError = false;
     StatsTracker.flush();
   }
   updatePlayButton();
@@ -1532,13 +1567,28 @@ function nextTrack(step = 1) {
   if (count === 0) return;
 
   const mode = PLAY_MODES[state.modeIndex];
-  let nextIdx;
+  const hasPlayable = state.tracks.some(isTrackPlayable);
+  let nextIdx = state.currentIndex;
+
   if (mode === 'shuffle' && count > 1) {
-    do {
-      nextIdx = Math.floor(Math.random() * count);
-    } while (nextIdx === state.currentIndex);
+    for (let tries = 0; tries < count * 2; tries += 1) {
+      const candidate = Math.floor(Math.random() * count);
+      if (candidate !== state.currentIndex && (!hasPlayable || isTrackPlayable(state.tracks[candidate]))) {
+        nextIdx = candidate;
+        break;
+      }
+    }
+    if (nextIdx === state.currentIndex) {
+      nextIdx = (state.currentIndex + step + count) % count;
+    }
   } else {
-    nextIdx = (state.currentIndex + step + count) % count;
+    for (let offset = 1; offset <= count; offset += 1) {
+      const candidate = (state.currentIndex + step * offset + count * offset) % count;
+      if (!hasPlayable || isTrackPlayable(state.tracks[candidate])) {
+        nextIdx = candidate;
+        break;
+      }
+    }
   }
   loadTrack(nextIdx, true);
 }
@@ -2055,6 +2105,9 @@ audio.addEventListener('loadedmetadata', () => {
 audio.addEventListener('play', () => {
   if (!state.isScratching) syncNowPlayingMeta();
 });
+audio.addEventListener('playing', () => {
+  state.consecutivePlayErrors = 0;
+});
 audio.addEventListener('pause', () => {
   if (!state.isScratching) syncNowPlayingMeta();
 });
@@ -2072,6 +2125,7 @@ audio.addEventListener('error', async () => {
   const code = audio.error?.code;
   const detail = String(audio.error?.message || '').trim();
   const track = getCurrentTrack();
+  const errGen = state.loadGen;
   const vid = track?.videoId || (String(track?.id || '').startsWith('ytm-') ? String(track.id).slice(4) : '');
 
   // Auto-recover once if a blob: or stale stream URL fails on a YouTube Music track
@@ -2079,12 +2133,13 @@ audio.addEventListener('error', async () => {
     state.lastAudioRecoveryKey = `${track.id}:${curSrc}`;
     try {
       const res = await SimpMusic.resolveYtmStream(vid);
+      if (errGen !== state.loadGen) return;
       if (res?.audioUrl && res.audioUrl !== curSrc && getCurrentTrack()?.id === track.id) {
         track.audioUrl = res.audioUrl;
         track.fileExt = res.fileExt || track.fileExt || 'm4a';
         audio.src = res.audioUrl;
         audio.load();
-        if (state.isPlaying) {
+        if (state.isPlaying || state.autoAdvanceOnError) {
           await audio.play().catch(() => {});
         }
         return;
@@ -2093,9 +2148,12 @@ audio.addEventListener('error', async () => {
       // Fall through to surfacing the real playback error below
     }
   }
+  if (errGen !== state.loadGen) return;
 
   let msg;
-  if (detail) {
+  if (detail && /502/.test(detail) && vid) {
+    msg = `YouTube blocked "${track?.title || 'track'}" (502 / 403) — try enabling YouTube Cookies in Settings`;
+  } else if (detail) {
     msg = `Playback error (${code || '?'}): ${detail}`;
   } else if (code === 4) {
     msg = 'Audio source not supported or unavailable (check GStreamer plugins or re-download track)';
@@ -2106,9 +2164,11 @@ audio.addEventListener('error', async () => {
   } else {
     msg = 'Audio playback error';
   }
+  const skipped = scheduleErrorSkip(errGen);
+  const finalMsg = skipped ? `${msg} — skipping` : msg;
   const hint = document.getElementById('dropHint');
-  if (hint) hint.textContent = msg;
-  showToast(msg, 'error');
+  if (hint) hint.textContent = finalMsg;
+  showToast(finalMsg, 'error');
 });
 
 // File / Folder / LRC triggers (native pickers in Tauri, <label for="..."> fallback in browser)
@@ -2349,8 +2409,11 @@ function shuffleArray(arr) {
 
 function playPlaylistList(list, startIndex = 0, shuffle = false) {
   if (!list || list.length === 0) return;
+  state.consecutivePlayErrors = 0;
   if (shuffle) {
-    state.tracks = shuffleArray(list);
+    const playable = list.filter(isTrackPlayable);
+    const pool = playable.length > 0 ? playable : list;
+    state.tracks = shuffleArray(pool);
     state.modeIndex = 2; // shuffle
     els.btnMode.title = `Playback mode: ${MODE_LABELS.shuffle}`;
     els.btnMode.style.color = 'var(--accent)';
@@ -2926,6 +2989,11 @@ async function loadSettingsIntoModal() {
       const q = settings?.audio_quality ?? settings?.audioQuality ?? 'best_m4a';
       els.selectAudioQuality.value = ['best_m4a', 'best_audio', 'opus_high'].includes(q) ? q : 'best_m4a';
     }
+    if (els.selectYtdlpCookies) {
+      const cb = String(settings?.ytdlp_cookies_browser ?? settings?.ytdlpCookiesBrowser ?? '').trim().toLowerCase();
+      const allowed = ['', 'firefox', 'zen', 'chrome', 'chromium', 'brave', 'edge', 'opera', 'vivaldi'];
+      els.selectYtdlpCookies.value = allowed.includes(cb) ? cb : '';
+    }
     const dir = settings?.download_dir ?? settings?.downloadDir;
     if (els.settingsDownloadDir && dir) {
       els.settingsDownloadDir.textContent = dir;
@@ -3226,6 +3294,7 @@ els.btnSaveSettings?.addEventListener('click', async () => {
   const closeToTray = Boolean(els.chkCloseToTray?.checked);
   const autoTranslate = Boolean(els.chkAutoTranslate?.checked);
   const audioQuality = els.selectAudioQuality?.value || 'best_m4a';
+  const ytdlpCookiesBrowser = els.selectYtdlpCookies?.value || null;
   const downloadDir = state.pendingDownloadDir ?? (current.downloadDir ?? current.download_dir ?? null);
 
   const payload = {
@@ -3236,6 +3305,7 @@ els.btnSaveSettings?.addEventListener('click', async () => {
     country: current.country || 'ZZ',
     autoTranslate,
     cacheLimitMb: Number(current.cacheLimitMb ?? current.cache_limit_mb ?? 2048),
+    ytdlpCookiesBrowser,
   };
 
   try {

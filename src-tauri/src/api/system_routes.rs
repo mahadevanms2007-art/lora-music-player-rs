@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::audio::tools;
-use crate::config::{Settings, DEFAULT_PORT};
+use crate::config::{normalize_cookies_browser, Settings, DEFAULT_PORT};
 use crate::state::AppState;
 use crate::storage::PersistedState;
 
@@ -119,13 +119,23 @@ pub async fn save_settings(
     if next.audio_quality.trim().is_empty() {
         next.audio_quality = "best_m4a".to_string();
     }
+    next.ytdlp_cookies_browser =
+        normalize_cookies_browser(next.ytdlp_cookies_browser.as_deref());
 
     let paths = state.paths.clone();
     let to_save = next.clone();
     let save_res = tokio::task::spawn_blocking(move || to_save.save(&paths)).await;
     match save_res {
         Ok(Ok(())) => {
-            *state.settings.write().await = next.clone();
+            let cookies_changed = {
+                let mut current = state.settings.write().await;
+                let changed = current.ytdlp_cookies_browser != next.ytdlp_cookies_browser;
+                *current = next.clone();
+                changed
+            };
+            if cookies_changed {
+                state.stream_resolver.clear_cache().await;
+            }
             (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "settings": next })),

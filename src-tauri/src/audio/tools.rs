@@ -80,6 +80,151 @@ fn search_path_env(binary_name: &str) -> Option<PathBuf> {
     None
 }
 
+pub fn find_node() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "node.exe" } else { "node" };
+    search_path_env(name)
+}
+
+fn zen_profile_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            let base = PathBuf::from(app_data);
+            roots.push(base.join("zen"));
+            roots.push(base.join("ZenBrowser"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(config_dir) = dirs::config_dir() {
+            roots.push(config_dir.join("zen"));
+        }
+        if let Some(home) = dirs::home_dir() {
+            roots.push(home.join(".zen"));
+            roots.push(
+                home.join(".var")
+                    .join("app")
+                    .join("app.zen_browser.zen")
+                    .join(".zen"),
+            );
+            roots.push(
+                home.join(".var")
+                    .join("app")
+                    .join("io.github.zen_browser.zen")
+                    .join("config")
+                    .join("zen"),
+            );
+        }
+    }
+    roots
+}
+
+fn pick_firefox_profile_dir(root: &Path) -> Option<PathBuf> {
+    if !root.is_dir() {
+        return None;
+    }
+    if root.join("cookies.sqlite").is_file() {
+        return Some(root.to_path_buf());
+    }
+
+    // Parse profiles.ini to honor Default=1, falling back to the first profile with cookies.sqlite.
+    if let Ok(ini) = std::fs::read_to_string(root.join("profiles.ini")) {
+        let mut current_path: Option<String> = None;
+        let mut current_rel = true;
+        let mut current_default = false;
+        let mut first_valid: Option<PathBuf> = None;
+
+        let mut flush = |path_opt: &mut Option<String>, is_rel: bool, is_default: bool| -> Option<PathBuf> {
+            let rel = path_opt.take()?;
+            let candidate = if is_rel {
+                root.join(rel)
+            } else {
+                PathBuf::from(rel)
+            };
+            if candidate.join("cookies.sqlite").is_file() {
+                if is_default {
+                    return Some(candidate);
+                }
+                if first_valid.is_none() {
+                    first_valid = Some(candidate);
+                }
+            }
+            None
+        };
+
+        for line in ini.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                if let Some(def) = flush(&mut current_path, current_rel, current_default) {
+                    return Some(def);
+                }
+                current_rel = true;
+                current_default = false;
+            } else if let Some(val) = trimmed.strip_prefix("Path=") {
+                current_path = Some(val.trim().to_string());
+            } else if let Some(val) = trimmed.strip_prefix("IsRelative=") {
+                current_rel = val.trim() != "0";
+            } else if let Some(val) = trimmed.strip_prefix("Default=") {
+                current_default = val.trim() == "1";
+            }
+        }
+        if let Some(def) = flush(&mut current_path, current_rel, current_default) {
+            return Some(def);
+        }
+        if first_valid.is_some() {
+            return first_valid;
+        }
+    }
+
+    // Fallback: inspect direct subdirectories and Profiles/* for cookies.sqlite.
+    for container in [root.to_path_buf(), root.join("Profiles")] {
+        if let Ok(entries) = std::fs::read_dir(&container) {
+            for entry in entries.flatten() {
+                let candidate = entry.path();
+                if candidate.is_dir() && candidate.join("cookies.sqlite").is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_cookies_browser_arg(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("zen") {
+        for root in zen_profile_roots() {
+            if let Some(profile) = pick_firefox_profile_dir(&root) {
+                return Some(format!("firefox:{}", profile.display()));
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("zen:") {
+        let path = Path::new(rest.trim());
+        if let Some(profile) = pick_firefox_profile_dir(path) {
+            return Some(format!("firefox:{}", profile.display()));
+        }
+        return Some(format!("firefox:{}", path.display()));
+    }
+    Some(trimmed.to_string())
+}
+
+/// Applies optional Node JS runtime and user-selected browser cookies args to yt-dlp.
+pub fn apply_ytdlp_runtime_args(cmd: &mut Command, cookies_browser: Option<&str>) {
+    if let Some(node_path) = find_node() {
+        cmd.arg("--js-runtimes")
+            .arg(format!("node:{}", node_path.display()));
+    }
+    if let Some(spec) = resolve_cookies_browser_arg(cookies_browser) {
+        cmd.arg("--cookies-from-browser").arg(spec);
+    }
+}
+
 pub fn find_ytdlp(bin_dir: &Path) -> Option<PathBuf> {
     let name = ytdlp_binary_name();
 

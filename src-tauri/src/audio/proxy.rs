@@ -11,7 +11,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-use super::resolver::{find_cached, safe_id, sanitize_video_id};
+use super::resolver::{find_cached, is_bot_or_rate_limit_error, safe_id, sanitize_video_id};
 use crate::state::AppState;
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
@@ -219,13 +219,18 @@ pub async fn proxy_stream(
     }
 
     let downloads_dir = state.effective_downloads_dir().await;
+    let cookies_browser = state.settings.read().await.ytdlp_cookies_browser.clone();
     let track_key = safe_id(&format!("ytm-{vid}"));
     if let Some(cached) = find_cached(&downloads_dir, &track_key) {
         return serve_file_with_range(&cached, range_header).await;
     }
 
     for attempt in 0..2 {
-        let resolved = match state.stream_resolver.resolve_url(&vid, attempt > 0).await {
+        let resolved = match state
+            .stream_resolver
+            .resolve_url(&vid, attempt > 0, cookies_browser.as_deref())
+            .await
+        {
             Ok(stream) => stream,
             Err(err) => return json_error(StatusCode::BAD_GATEWAY, err.to_string()),
         };
@@ -250,7 +255,14 @@ pub async fn proxy_stream(
         match req.send().await {
             Ok(up_resp) => {
                 let status = up_resp.status();
-                if attempt == 0 && (status == StatusCode::FORBIDDEN || status == StatusCode::GONE) {
+                let bot_blocked = resolved
+                    .fallback_error
+                    .as_deref()
+                    .is_some_and(is_bot_or_rate_limit_error);
+                if attempt == 0
+                    && !bot_blocked
+                    && (status == StatusCode::FORBIDDEN || status == StatusCode::GONE)
+                {
                     state.stream_resolver.invalidate(&vid).await;
                     continue;
                 }
@@ -267,10 +279,12 @@ pub async fn proxy_stream(
                 }
 
                 if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
-                    return json_error(
-                        StatusCode::BAD_GATEWAY,
-                        format!("Upstream HTTP {}", status.as_u16()),
-                    );
+                    let msg = if status == StatusCode::FORBIDDEN && (bot_blocked || resolved.from_fallback) {
+                        "YouTube blocked this stream (HTTP 403 / rate-limit). Enable YouTube Cookies in Settings or wait a bit.".to_string()
+                    } else {
+                        format!("Upstream HTTP {}", status.as_u16())
+                    };
+                    return json_error(StatusCode::BAD_GATEWAY, msg);
                 }
 
                 let up_headers = up_resp.headers().clone();

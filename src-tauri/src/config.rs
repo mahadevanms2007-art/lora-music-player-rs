@@ -60,6 +60,7 @@ pub struct Settings {
     pub country: String,
     pub auto_translate: bool,
     pub cache_limit_mb: u64,
+    pub ytdlp_cookies_browser: Option<String>,
 }
 
 impl Default for Settings {
@@ -72,6 +73,7 @@ impl Default for Settings {
             country: "ZZ".to_string(),
             auto_translate: true,
             cache_limit_mb: 2048,
+            ytdlp_cookies_browser: None,
         }
     }
 }
@@ -92,6 +94,7 @@ impl Settings {
                 if settings.audio_quality.trim().is_empty() {
                     settings.audio_quality = "best_m4a".to_string();
                 }
+                settings.ytdlp_cookies_browser = normalize_cookies_browser(settings.ytdlp_cookies_browser.as_deref());
                 settings
             }
             Err(err) => {
@@ -132,6 +135,15 @@ impl Settings {
             );
         }
         paths.downloads_dir.clone()
+    }
+}
+
+pub fn normalize_cookies_browser(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 

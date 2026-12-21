@@ -609,6 +609,23 @@
                 <option value="opus_high">Opus High</option>
               </select>
             </div>
+            <div class="settings-row">
+              <div class="settings-row-copy">
+                <span class="settings-row-label">YouTube Cookies</span>
+                <span class="settings-row-desc">Optional: let yt-dlp use a signed-in browser if YouTube blocks streams (403 / bot check)</span>
+              </div>
+              <select id="selectYtdlpCookies" class="song-playlist-select settings-select">
+                <option value="">None (default)</option>
+                <option value="firefox">Firefox</option>
+                <option value="zen">Zen Browser</option>
+                <option value="chrome">Chrome</option>
+                <option value="chromium">Chromium</option>
+                <option value="brave">Brave</option>
+                <option value="edge">Edge</option>
+                <option value="opera">Opera</option>
+                <option value="vivaldi">Vivaldi</option>
+              </select>
+            </div>
             <div class="settings-inline-actions">
               <button class="icon-pill accent-pill" id="btnSaveSettings" type="button">Save Settings</button>
               <span class="settings-note" id="settingsSaveStatus"></span>

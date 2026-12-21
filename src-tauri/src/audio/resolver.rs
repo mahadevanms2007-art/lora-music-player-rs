@@ -23,6 +23,17 @@ pub struct ResolvedStream {
     pub mime_type: String,
     pub headers: HashMap<String, String>,
     pub ext: String,
+    pub from_fallback: bool,
+    pub fallback_error: Option<String>,
+}
+
+pub fn is_bot_or_rate_limit_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("not a bot")
+        || lower.contains("sign in to confirm")
+        || lower.contains("http error 429")
+        || lower.contains("too many requests")
+        || lower.contains("http 429")
 }
 
 pub struct StreamResolver {
@@ -97,6 +108,7 @@ impl StreamResolver {
         &self,
         video_id: &str,
         force_refresh: bool,
+        cookies_browser: Option<&str>,
     ) -> anyhow::Result<ResolvedStream> {
         let vid = sanitize_video_id(video_id);
         if vid.is_empty() {
@@ -113,17 +125,20 @@ impl StreamResolver {
         }
 
         let mut errors = Vec::new();
+        let mut ytdlp_error: Option<String> = None;
 
         // Strategy A: managed or system yt-dlp binary.
         if let Some(ytdlp_path) = tools::find_ytdlp(&self.bin_dir) {
-            match resolve_via_ytdlp(&ytdlp_path, &vid).await {
+            match resolve_via_ytdlp(&ytdlp_path, &vid, cookies_browser).await {
                 Ok(stream) => {
                     self.store_cached(&vid, stream.clone()).await;
                     return Ok(stream);
                 }
                 Err(err) => {
-                    warn!(video_id = %vid, error = %err, "yt-dlp resolution failed, trying InnerTube fallback");
-                    errors.push(format!("yt-dlp: {err}"));
+                    let msg = err.to_string();
+                    warn!(video_id = %vid, error = %msg, "yt-dlp resolution failed, trying InnerTube fallback");
+                    errors.push(format!("yt-dlp: {msg}"));
+                    ytdlp_error = Some(msg);
                 }
             }
         } else {
@@ -132,7 +147,9 @@ impl StreamResolver {
 
         // Strategy B: pure-Rust InnerTube player fallback for unsigned adaptive streams.
         match resolve_via_innertube(&self.http, &vid).await {
-            Ok(stream) => {
+            Ok(mut stream) => {
+                stream.from_fallback = true;
+                stream.fallback_error = ytdlp_error;
                 debug!(video_id = %vid, ext = %stream.ext, "Resolved stream via InnerTube fallback");
                 self.store_cached(&vid, stream.clone()).await;
                 return Ok(stream);
@@ -141,6 +158,15 @@ impl StreamResolver {
                 warn!(video_id = %vid, error = %err, "InnerTube fallback resolution failed");
                 errors.push(format!("innertube: {err}"));
             }
+        }
+
+        if ytdlp_error
+            .as_deref()
+            .is_some_and(is_bot_or_rate_limit_error)
+        {
+            anyhow::bail!(
+                "YouTube rate-limited or requested a bot check for {vid}. Wait a bit or enable YouTube Cookies in Settings."
+            );
         }
 
         anyhow::bail!(
@@ -156,8 +182,14 @@ impl StreamResolver {
         }
     }
 
-    pub async fn preload(&self, video_id: &str) -> anyhow::Result<()> {
-        self.resolve_url(video_id, false).await.map(|_| ())
+    pub async fn clear_cache(&self) {
+        self.cache.write().await.clear();
+    }
+
+    pub async fn preload(&self, video_id: &str, cookies_browser: Option<&str>) -> anyhow::Result<()> {
+        self.resolve_url(video_id, false, cookies_browser)
+            .await
+            .map(|_| ())
     }
 
     async fn store_cached(&self, vid: &str, stream: ResolvedStream) {
@@ -170,7 +202,11 @@ impl StreamResolver {
     }
 }
 
-async fn resolve_via_ytdlp(ytdlp_path: &Path, vid: &str) -> anyhow::Result<ResolvedStream> {
+async fn resolve_via_ytdlp(
+    ytdlp_path: &Path,
+    vid: &str,
+    cookies_browser: Option<&str>,
+) -> anyhow::Result<ResolvedStream> {
     let url = format!("https://music.youtube.com/watch?v={vid}");
     let mut cmd = Command::new(ytdlp_path);
     cmd.args([
@@ -180,12 +216,13 @@ async fn resolve_via_ytdlp(ytdlp_path: &Path, vid: &str) -> anyhow::Result<Resol
         "--no-cache-dir",
         "-f",
         "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-        &url,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    ]);
+    tools::apply_ytdlp_runtime_args(&mut cmd, cookies_browser);
+    cmd.arg(&url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     tools::configure_command(&mut cmd);
 
     let output = tokio::time::timeout(YTDLP_RESOLVE_TIMEOUT, cmd.output())
@@ -270,6 +307,8 @@ fn parse_ytdlp_info(info: &Value) -> anyhow::Result<ResolvedStream> {
         mime_type: mime_for_ext(&ext).to_string(),
         headers,
         ext,
+        from_fallback: false,
+        fallback_error: None,
     })
 }
 
@@ -457,6 +496,8 @@ fn extract_innertube_audio(body: &Value, user_agent: &str) -> Option<ResolvedStr
             mime_type,
             headers,
             ext,
+            from_fallback: true,
+            fallback_error: None,
         })
     };
 

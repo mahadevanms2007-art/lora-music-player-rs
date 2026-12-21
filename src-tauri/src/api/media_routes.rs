@@ -55,12 +55,17 @@ pub async fn ytm_stream(
     }
 
     let downloads_dir = state.effective_downloads_dir().await;
+    let cookies_browser = state.settings.read().await.ytdlp_cookies_browser.clone();
     let track_key = safe_id(&format!("ytm-{vid}"));
     if let Some(cached_path) = find_cached(&downloads_dir, &track_key) {
         return cached_file_json(&cached_path);
     }
 
-    match state.stream_resolver.resolve_url(&vid, false).await {
+    match state
+        .stream_resolver
+        .resolve_url(&vid, false, cookies_browser.as_deref())
+        .await
+    {
         Ok(resolved) => {
             let base = state.backend_base_url().await;
             (
@@ -89,7 +94,11 @@ pub async fn ytm_stream(
                 uri: None,
                 duration_sec: None,
             };
-            match state.downloader.download_track(&downloads_dir, &req).await {
+            match state
+                .downloader
+                .download_track(&downloads_dir, &req, cookies_browser.as_deref())
+                .await
+            {
                 Ok(result) => (StatusCode::OK, Json(result)).into_response(),
                 Err(dl_err) => (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -127,7 +136,12 @@ pub async fn ytm_preload(
             .into_response();
     }
 
-    match state.stream_resolver.preload(&vid).await {
+    let cookies_browser = state.settings.read().await.ytdlp_cookies_browser.clone();
+    match state
+        .stream_resolver
+        .preload(&vid, cookies_browser.as_deref())
+        .await
+    {
         Ok(()) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "cached": false })),
@@ -279,7 +293,12 @@ pub async fn api_download(
     Json(req): Json<DownloadRequest>,
 ) -> Response {
     let downloads_dir = state.effective_downloads_dir().await;
-    match state.downloader.download_track(&downloads_dir, &req).await {
+    let cookies_browser = state.settings.read().await.ytdlp_cookies_browser.clone();
+    match state
+        .downloader
+        .download_track(&downloads_dir, &req, cookies_browser.as_deref())
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(result)).into_response(),
         Err(err) => {
             tracing::warn!(error = %err, "Track download failed");

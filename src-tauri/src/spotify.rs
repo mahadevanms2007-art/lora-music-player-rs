@@ -17,7 +17,7 @@ const PATHFINDER_URL: &str = "https://api-partner.spotify.com/pathfinder/v2/quer
 const FETCH_PLAYLIST_CONTENTS_HASH: &str =
     "9c53fb83f35c6a177be88bf1b67cb080b853e86b576ed174216faa8f9164fc8f";
 const DESKTOP_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
-const MATCH_CONCURRENCY: usize = 10;
+const MATCH_CONCURRENCY: usize = 4;
 const EMBED_TRACK_CAP: usize = 100;
 const PAGE_LIMIT: usize = 100;
 const MAX_PLAYLIST_TRACKS: usize = 5000;

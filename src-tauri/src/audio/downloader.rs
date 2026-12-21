@@ -105,6 +105,7 @@ impl DownloadManager {
         &self,
         downloads_dir: &Path,
         req: &DownloadRequest,
+        cookies_browser: Option<&str>,
     ) -> anyhow::Result<DownloadResult> {
         tokio::fs::create_dir_all(downloads_dir).await?;
 
@@ -149,6 +150,7 @@ impl DownloadManager {
                     &out_template,
                     &url,
                     false,
+                    cookies_browser,
                 )
                 .await;
                 if let Some(path) = find_cached(downloads_dir, &track_key) {
@@ -175,6 +177,7 @@ impl DownloadManager {
                     &out_template,
                     &query,
                     true,
+                    cookies_browser,
                 )
                 .await;
                 if let Some(path) = find_cached(downloads_dir, &track_key) {
@@ -204,10 +207,12 @@ async fn run_ytdlp_download(
     out_template: &str,
     target: &str,
     is_search: bool,
+    cookies_browser: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut cmd = Command::new(ytdlp_path);
     cmd.current_dir(downloads_dir)
         .args(["--no-playlist", "--no-warnings"]);
+    tools::apply_ytdlp_runtime_args(&mut cmd, cookies_browser);
 
     if is_search {
         cmd.args([
@@ -410,5 +415,52 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bot_check_and_cookies_helpers_work() {
+        use crate::audio::resolver::is_bot_or_rate_limit_error;
+        use crate::audio::tools::resolve_cookies_browser_arg;
+        use crate::config::normalize_cookies_browser;
+
+        assert!(is_bot_or_rate_limit_error(
+            "ERROR: [youtube] IsjSfB3Wmwg: Sign in to confirm you're not a bot."
+        ));
+        assert!(is_bot_or_rate_limit_error("HTTP Error 429: Too Many Requests"));
+        assert!(!is_bot_or_rate_limit_error("Video unavailable"));
+
+        assert_eq!(normalize_cookies_browser(None), None);
+        assert_eq!(normalize_cookies_browser(Some("  ")), None);
+        assert_eq!(normalize_cookies_browser(Some("none")), None);
+        assert_eq!(
+            normalize_cookies_browser(Some(" zen ")),
+            Some("zen".to_string())
+        );
+
+        let root = make_temp_dir("zen_profile");
+        let p_other = root.join("other.profile");
+        let p_default = root.join("main.default-release");
+        std::fs::create_dir_all(&p_other).expect("mkdir other");
+        std::fs::create_dir_all(&p_default).expect("mkdir default");
+        std::fs::write(p_other.join("cookies.sqlite"), b"db").expect("write other db");
+        std::fs::write(p_default.join("cookies.sqlite"), b"db").expect("write default db");
+        std::fs::write(
+            root.join("profiles.ini"),
+            "[Profile0]\nName=other\nIsRelative=1\nPath=other.profile\n\n[Profile1]\nName=main\nIsRelative=1\nPath=main.default-release\nDefault=1\n",
+        )
+        .expect("write profiles.ini");
+
+        let spec = format!("zen:{}", root.display());
+        assert_eq!(
+            resolve_cookies_browser_arg(Some(&spec)),
+            Some(format!("firefox:{}", p_default.display()))
+        );
+        assert_eq!(resolve_cookies_browser_arg(Some("none")), None);
+        assert_eq!(
+            resolve_cookies_browser_arg(Some("firefox")),
+            Some("firefox".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
