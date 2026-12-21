@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use super::resolver::{find_cached, safe_id, sanitize_video_id, ytdlp_format_args};
+use super::resolver::{
+    find_cached, is_bot_or_rate_limit_error, safe_id, sanitize_video_id, ytdlp_format_args,
+};
 use super::tools;
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
@@ -158,13 +160,37 @@ impl DownloadManager {
                     false,
                     cookies_browser,
                     audio_quality,
+                    None,
                 )
                 .await;
                 if let Some(path) = find_cached(downloads_dir, &track_key) {
                     return Ok(result_for_file(&path, false));
                 }
                 if let Err(err) = res {
-                    last_error = Some(err.to_string());
+                    let msg = err.to_string();
+                    if cookies_browser.is_none() && is_bot_or_rate_limit_error(&msg) {
+                        let fallback_res = run_ytdlp_download(
+                            &ytdlp_path,
+                            &self.ytdlp_cache_dir,
+                            ffmpeg_path.as_deref(),
+                            downloads_dir,
+                            &out_template,
+                            &url,
+                            false,
+                            None,
+                            audio_quality,
+                            Some(("web_embedded", "18/best[acodec!=none][protocol=https]")),
+                        )
+                        .await;
+                        if let Some(path) = find_cached(downloads_dir, &track_key) {
+                            return Ok(result_for_file(&path, false));
+                        }
+                        if let Err(fb_err) = fallback_res {
+                            last_error = Some(fb_err.to_string());
+                        }
+                    } else {
+                        last_error = Some(msg);
+                    }
                 }
             }
 
@@ -187,6 +213,7 @@ impl DownloadManager {
                     true,
                     cookies_browser,
                     audio_quality,
+                    None,
                 )
                 .await;
                 if let Some(path) = find_cached(downloads_dir, &track_key) {
@@ -220,6 +247,7 @@ async fn run_ytdlp_download(
     is_search: bool,
     cookies_browser: Option<&str>,
     audio_quality: &str,
+    client_override: Option<(&str, &str)>,
 ) -> anyhow::Result<()> {
     let (format_sel, format_sort) = ytdlp_format_args(audio_quality);
     let mut cmd = Command::new(ytdlp_path);
@@ -237,7 +265,16 @@ async fn run_ytdlp_download(
         ]);
     }
 
-    cmd.args(["-f", format_sel, "-S", format_sort]);
+    if let Some((client, fmt)) = client_override {
+        cmd.args([
+            "--extractor-args",
+            &format!("youtube:player_client={client}"),
+            "-f",
+            fmt,
+        ]);
+    } else {
+        cmd.args(["-f", format_sel, "-S", format_sort]);
+    }
 
     if let Some(ffmpeg) = ffmpeg_path {
         cmd.arg("--ffmpeg-location").arg(ffmpeg);

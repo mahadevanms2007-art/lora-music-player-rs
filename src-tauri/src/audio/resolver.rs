@@ -20,7 +20,9 @@ const YTDLP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 const INNERTUBE_TIMEOUT: Duration = Duration::from_secs(12);
 const CACHE_PRUNE_THRESHOLD: usize = 512;
 const MIN_CACHED_BYTES: u64 = 4096;
-const AUDIO_EXTENSIONS: [&str; 7] = ["mp3", "m4a", "webm", "ogg", "opus", "wav", "flac"];
+const AUDIO_EXTENSIONS: [&str; 8] = ["mp3", "m4a", "mp4", "webm", "ogg", "opus", "wav", "flac"];
+const BOT_COOLDOWN_SECS: u64 = 600;
+const WEB_EMBEDDED_FORMAT: &str = "18/best[acodec!=none][protocol=https]";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedStream {
@@ -102,6 +104,7 @@ pub struct StreamResolver {
     cache_path: PathBuf,
     cache: RwLock<HashMap<String, CachedStreamEntry>>,
     in_flight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    bot_cooldown_until: RwLock<u64>,
 }
 
 pub fn sanitize_video_id(raw: &str) -> String {
@@ -182,6 +185,7 @@ impl StreamResolver {
             cache_path,
             cache: RwLock::new(initial_cache),
             in_flight: Mutex::new(HashMap::new()),
+            bot_cooldown_until: RwLock::new(0),
         }
     }
 
@@ -246,24 +250,63 @@ impl StreamResolver {
 
             // Strategy A: managed or system yt-dlp binary (supports JS sig solving & highest quality).
             if let Some(ytdlp_path) = tools::find_ytdlp(&self.bin_dir) {
-                match resolve_via_ytdlp(
-                    &ytdlp_path,
-                    &self.ytdlp_cache_dir,
-                    &vid,
-                    cookies_browser,
-                    quality,
-                )
-                .await
-                {
-                    Ok(stream) => {
-                        self.store_cached(&vid, quality, stream.clone()).await;
-                        return Ok(stream);
+                let in_bot_cooldown = cookies_browser.is_none()
+                    && *self.bot_cooldown_until.read().await > unix_now_secs();
+
+                if !in_bot_cooldown {
+                    match resolve_via_ytdlp(
+                        &ytdlp_path,
+                        &self.ytdlp_cache_dir,
+                        &vid,
+                        cookies_browser,
+                        quality,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(stream) => {
+                            self.store_cached(&vid, quality, stream.clone()).await;
+                            return Ok(stream);
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            warn!(video_id = %vid, error = %msg, "yt-dlp resolution failed, trying fallback");
+                            if cookies_browser.is_none() && is_bot_or_rate_limit_error(&msg) {
+                                *self.bot_cooldown_until.write().await =
+                                    unix_now_secs() + BOT_COOLDOWN_SECS;
+                            }
+                            errors.push(format!("yt-dlp: {msg}"));
+                            ytdlp_error = Some(msg);
+                        }
                     }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        warn!(video_id = %vid, error = %msg, "yt-dlp resolution failed, trying InnerTube fallback");
-                        errors.push(format!("yt-dlp: {msg}"));
-                        ytdlp_error = Some(msg);
+                }
+
+                // Strategy A2: zero-cookie web_embedded fallback (bypasses anonymous bot check with full-range mp4/AAC).
+                if cookies_browser.is_none()
+                    && (in_bot_cooldown
+                        || ytdlp_error
+                            .as_deref()
+                            .is_some_and(is_bot_or_rate_limit_error))
+                {
+                    match resolve_via_ytdlp(
+                        &ytdlp_path,
+                        &self.ytdlp_cache_dir,
+                        &vid,
+                        None,
+                        quality,
+                        Some(("web_embedded", WEB_EMBEDDED_FORMAT)),
+                    )
+                    .await
+                    {
+                        Ok(stream) => {
+                            debug!(video_id = %vid, ext = %stream.ext, "Resolved full stream via web_embedded fallback");
+                            self.store_cached(&vid, quality, stream.clone()).await;
+                            return Ok(stream);
+                        }
+                        Err(err) => {
+                            warn!(video_id = %vid, error = %err, "web_embedded fallback failed");
+                            errors.push(format!("web_embedded: {err}"));
+                        }
                     }
                 }
             } else {
@@ -323,6 +366,7 @@ impl StreamResolver {
     }
 
     pub async fn clear_cache(&self) {
+        *self.bot_cooldown_until.write().await = 0;
         let snapshot = {
             let mut guard = self.cache.write().await;
             guard.clear();
@@ -396,6 +440,7 @@ async fn resolve_via_ytdlp(
     vid: &str,
     cookies_browser: Option<&str>,
     audio_quality: &str,
+    client_override: Option<(&str, &str)>,
 ) -> anyhow::Result<ResolvedStream> {
     let url = format!("https://music.youtube.com/watch?v={vid}");
     let (format_sel, format_sort) = ytdlp_format_args(audio_quality);
@@ -408,8 +453,17 @@ async fn resolve_via_ytdlp(
         "--no-write-subs",
         "--cache-dir",
     ])
-    .arg(cache_dir)
-    .args(["-f", format_sel, "-S", format_sort]);
+    .arg(cache_dir);
+    if let Some((client, fmt)) = client_override {
+        cmd.args([
+            "--extractor-args",
+            &format!("youtube:player_client={client}"),
+            "-f",
+            fmt,
+        ]);
+    } else {
+        cmd.args(["-f", format_sel, "-S", format_sort]);
+    }
     tools::apply_ytdlp_runtime_args(&mut cmd, cookies_browser);
     cmd.arg(&url)
         .stdin(Stdio::null())
