@@ -13,9 +13,14 @@ use crate::state::AppState;
 use crate::ytm::Track;
 
 const EMBED_BASE: &str = "https://open.spotify.com/embed";
+const PATHFINDER_URL: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
+const FETCH_PLAYLIST_CONTENTS_HASH: &str =
+    "9c53fb83f35c6a177be88bf1b67cb080b853e86b576ed174216faa8f9164fc8f";
 const DESKTOP_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
-const MATCH_CONCURRENCY: usize = 6;
+const MATCH_CONCURRENCY: usize = 10;
 const EMBED_TRACK_CAP: usize = 100;
+const PAGE_LIMIT: usize = 100;
+const MAX_PLAYLIST_TRACKS: usize = 5000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpotifyRef {
@@ -28,6 +33,8 @@ pub struct SpotifyRawTrack {
     pub uri: String,
     pub title: String,
     pub artist: String,
+    pub album: String,
+    pub cover_url: String,
     pub duration_sec: u64,
 }
 
@@ -37,6 +44,8 @@ pub struct SpotifyCollection {
     pub id: String,
     pub name: String,
     pub cover_url: String,
+    pub access_token: Option<String>,
+    pub truncated: bool,
     pub tracks: Vec<SpotifyRawTrack>,
 }
 
@@ -201,6 +210,8 @@ pub fn parse_embed_html(html: &str, kind: &str, id: &str) -> anyhow::Result<Spot
             uri,
             title,
             artist,
+            album: String::new(),
+            cover_url: String::new(),
             duration_sec,
         });
     }
@@ -209,13 +220,164 @@ pub fn parse_embed_html(html: &str, kind: &str, id: &str) -> anyhow::Result<Spot
         bail!("Spotify {kind} is private, unavailable, or contains no tracks");
     }
 
+    let access_token = root
+        .pointer("/props/pageProps/state/settings/session/accessToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     Ok(SpotifyCollection {
         kind: kind.to_string(),
         id: id.to_string(),
         name,
         cover_url,
+        access_token,
+        truncated: false,
         tracks,
     })
+}
+
+fn parse_pathfinder_page(root: &Value) -> anyhow::Result<(Vec<SpotifyRawTrack>, usize, usize)> {
+    let content = root
+        .pointer("/data/playlistV2/content")
+        .context("Missing playlistV2.content in Spotify Pathfinder response")?;
+    let total_count = content
+        .get("totalCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let items = content
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|arr| arr.as_slice())
+        .unwrap_or(&[]);
+
+    let mut out = Vec::with_capacity(items.len());
+    for entry in items {
+        let Some(data) = entry.pointer("/itemV2/data") else {
+            continue;
+        };
+        if data.get("__typename").and_then(Value::as_str) != Some("Track") {
+            continue;
+        }
+        let title = data
+            .get("name")
+            .and_then(Value::as_str)
+            .map(normalize_ws)
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let artist = data
+            .pointer("/artists/items")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.pointer("/profile/name").and_then(Value::as_str))
+                    .map(normalize_ws)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let uri = data
+            .get("uri")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let duration_ms = data
+            .pointer("/trackDuration/totalMilliseconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let album = data
+            .pointer("/albumOfTrack/name")
+            .and_then(Value::as_str)
+            .map(normalize_ws)
+            .unwrap_or_default();
+        let cover_url = data
+            .pointer("/albumOfTrack")
+            .map(pick_largest_image)
+            .unwrap_or_default();
+
+        out.push(SpotifyRawTrack {
+            uri,
+            title,
+            artist,
+            album,
+            cover_url,
+            duration_sec: duration_ms / 1000,
+        });
+    }
+
+    Ok((out, items.len(), total_count))
+}
+
+async fn fetch_remaining_playlist_tracks(
+    http: &reqwest::Client,
+    playlist_id: &str,
+    access_token: &str,
+    start_offset: usize,
+) -> anyhow::Result<(Vec<SpotifyRawTrack>, bool)> {
+    let mut extra = Vec::new();
+    let mut offset = start_offset;
+    let mut truncated = false;
+
+    while offset < MAX_PLAYLIST_TRACKS {
+        let payload = serde_json::json!({
+            "variables": {
+                "uri": format!("spotify:playlist:{playlist_id}"),
+                "offset": offset,
+                "limit": PAGE_LIMIT,
+            },
+            "operationName": "fetchPlaylistContents",
+            "extensions": {
+                "persistedQuery": {
+                    "version": 1,
+                    "sha256Hash": FETCH_PLAYLIST_CONTENTS_HASH,
+                }
+            }
+        });
+
+        let resp = http
+            .post(PATHFINDER_URL)
+            .header(USER_AGENT, DESKTOP_UA)
+            .header("Authorization", format!("Bearer {access_token}"))
+            .header("app-platform", "WebPlayer")
+            .header(ACCEPT, "application/json")
+            .json(&payload)
+            .send()
+            .await
+            .with_context(|| format!("Pathfinder page fetch failed at offset {offset}"))?;
+
+        if !resp.status().is_success() {
+            bail!(
+                "Spotify Pathfinder returned HTTP {} at offset {offset}",
+                resp.status()
+            );
+        }
+
+        let body: Value = resp
+            .json()
+            .await
+            .context("Invalid JSON from Spotify Pathfinder")?;
+        let (page_tracks, raw_count, total_count) = parse_pathfinder_page(&body)?;
+        extra.extend(page_tracks);
+
+        if raw_count == 0 {
+            break;
+        }
+        offset += raw_count;
+        if total_count > 0 && offset >= total_count {
+            break;
+        }
+        if offset >= MAX_PLAYLIST_TRACKS && (total_count == 0 || offset < total_count) {
+            truncated = true;
+            break;
+        }
+    }
+
+    Ok((extra, truncated))
 }
 
 fn capitalize(s: &str) -> &'static str {
@@ -253,7 +415,42 @@ pub async fn fetch_spotify_collection(
         .text()
         .await
         .context("Failed to read Spotify response body")?;
-    parse_embed_html(&html, &spec.kind, &spec.id)
+    let mut collection = parse_embed_html(&html, &spec.kind, &spec.id)?;
+
+    // Embed payload caps at 100 tracks; paginate past 100 via Spotify Pathfinder v2 using the embed session token.
+    if collection.kind == "playlist" && collection.tracks.len() >= EMBED_TRACK_CAP {
+        if let Some(token) = collection.access_token.as_deref() {
+            let start_offset = collection.tracks.len();
+            match fetch_remaining_playlist_tracks(http, &collection.id, token, start_offset).await {
+                Ok((more, hit_cap)) => {
+                    let mut seen_uris: HashSet<String> = collection
+                        .tracks
+                        .iter()
+                        .filter(|t| !t.uri.is_empty())
+                        .map(|t| t.uri.clone())
+                        .collect();
+                    for track in more {
+                        if track.uri.is_empty() || seen_uris.insert(track.uri.clone()) {
+                            collection.tracks.push(track);
+                        }
+                    }
+                    collection.truncated = hit_cap;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        playlist_id = %collection.id,
+                        error = %err,
+                        "Spotify pagination beyond 100 tracks failed; returning first 100"
+                    );
+                    collection.truncated = true;
+                }
+            }
+        } else {
+            collection.truncated = true;
+        }
+    }
+
+    Ok(collection)
 }
 
 fn norm_cmp(s: &str) -> String {
@@ -311,7 +508,7 @@ pub async fn import_and_match_playlist(
         .context("Please provide a valid Spotify playlist or album link")?;
     let collection = fetch_spotify_collection(&state.http, &spec).await?;
     let total_count = collection.tracks.len();
-    let truncated = collection.kind == "playlist" && total_count >= EMBED_TRACK_CAP;
+    let truncated = collection.truncated;
     let playlist_cover = collection.cover_url.clone();
 
     let sem = Arc::new(Semaphore::new(MATCH_CONCURRENCY));
@@ -348,7 +545,9 @@ pub async fn import_and_match_playlist(
                     } else {
                         raw.artist
                     },
-                    album: if hit.album.is_empty() {
+                    album: if !raw.album.is_empty() {
+                        raw.album
+                    } else if hit.album.is_empty() {
                         fallback_album
                     } else {
                         hit.album
@@ -358,10 +557,12 @@ pub async fn import_and_match_playlist(
                     } else {
                         raw.duration_sec
                     },
-                    cover_url: if hit.cover_url.is_empty() {
-                        fallback_cover
-                    } else {
+                    cover_url: if !hit.cover_url.is_empty() {
                         hit.cover_url
+                    } else if !raw.cover_url.is_empty() {
+                        raw.cover_url
+                    } else {
+                        fallback_cover
                     },
                     matched: true,
                 }
@@ -383,9 +584,17 @@ pub async fn import_and_match_playlist(
                     } else {
                         raw.artist
                     },
-                    album: fallback_album,
+                    album: if !raw.album.is_empty() {
+                        raw.album
+                    } else {
+                        fallback_album
+                    },
                     duration_sec: raw.duration_sec,
-                    cover_url: fallback_cover,
+                    cover_url: if !raw.cover_url.is_empty() {
+                        raw.cover_url
+                    } else {
+                        fallback_cover
+                    },
                     matched: false,
                 }
             };
@@ -496,5 +705,54 @@ mod tests {
         assert_eq!(col.tracks[0].title, "BIRDBRAIN");
         assert_eq!(col.tracks[0].artist, "Jamie Paige, OK Glass");
         assert_eq!(col.tracks[0].duration_sec, 256);
+    }
+
+    #[test]
+    fn parses_pathfinder_page_and_skips_non_tracks() {
+        let body = serde_json::json!({
+            "data": {
+                "playlistV2": {
+                    "content": {
+                        "totalCount": 200,
+                        "items": [
+                            {
+                                "itemV2": {
+                                    "data": {
+                                        "__typename": "Track",
+                                        "name": "Back on the Chain Gang",
+                                        "uri": "spotify:track:4cMHCRLPNoEbpnl2rz6GS9",
+                                        "trackDuration": { "totalMilliseconds": 231120 },
+                                        "artists": { "items": [{ "profile": { "name": "Pretenders" } }] },
+                                        "albumOfTrack": {
+                                            "name": "Learning to Crawl",
+                                            "coverArt": { "sources": [
+                                                { "width": 64, "url": "https://i.scdn.co/small.jpg" },
+                                                { "width": 640, "url": "https://i.scdn.co/large.jpg" }
+                                            ]}
+                                        }
+                                    }
+                                }
+                            },
+                            {
+                                "itemV2": {
+                                    "data": {
+                                        "__typename": "Episode",
+                                        "name": "Some Podcast"
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let (tracks, raw_count, total) = parse_pathfinder_page(&body).unwrap();
+        assert_eq!(raw_count, 2);
+        assert_eq!(total, 200);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].artist, "Pretenders");
+        assert_eq!(tracks[0].album, "Learning to Crawl");
+        assert_eq!(tracks[0].cover_url, "https://i.scdn.co/large.jpg");
+        assert_eq!(tracks[0].duration_sec, 231);
     }
 }

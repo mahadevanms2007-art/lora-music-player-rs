@@ -2777,7 +2777,7 @@ async function importSpotifyPlaylist(rawUrl) {
     closeSpotifyModal();
     if (els.spotifyUrlInput) els.spotifyUrlInput.value = '';
 
-    const capNote = pl.truncated ? ' (first 100 public tracks)' : '';
+    const capNote = pl.truncated ? ' (partial — pagination stopped early)' : '';
     const msg = `Saved "${cleanPl.name}" — ${pl.matchedCount}/${pl.totalCount} songs ready${capNote}`;
     if (hint) hint.textContent = msg;
     setInlineNote(els.spotifyImportStatus, msg, 'ok');
